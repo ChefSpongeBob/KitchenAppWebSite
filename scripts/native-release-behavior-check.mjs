@@ -77,7 +77,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
 
 const policy = fixture({ native: false });
 assert.equal(policy.listeners.size, 0, 'Ordinary browsers retain their existing behavior');
-for (const href of ['/reports/waste.csv', '/reports/schedule.csv?publish_id=x', '/api/documents/media/tenant/private.pdf']) {
+for (const href of ['/reports/waste.csv', '/reports/schedule.csv?publish_id=x', '/api/documents/media/tenant/private.pdf', '/admin/users/employee/packet.csv?packet=approved-record']) {
   assert.equal(policy.nativeDownloadUrl(href, 'https://localhost').origin, 'https://criminiops.com');
   assert.equal(policy.nativeDownloadUrl(href, 'capacitor://localhost').origin, 'https://criminiops.com');
 }

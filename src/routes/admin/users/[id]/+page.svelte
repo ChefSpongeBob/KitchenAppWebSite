@@ -3,6 +3,8 @@
 	import PageHeader from '#lib/components/ui/PageHeader.svelte';
 	import ManagerSectionNav from '#lib/components/ui/ManagerSectionNav.svelte';
 	import OnboardingFormPreview from '#lib/components/ui/OnboardingFormPreview.svelte';
+	import HrPacketRecord from '#lib/components/ui/HrPacketRecord.svelte';
+	import type { readEmployeeHrPacket, listEmployeeHrPackets } from '#lib/server/hrPacketRecords.ts';
 	import { applyAction, enhance } from '$app/forms';
 	import { goto, invalidateAll } from '$app/navigation';
 	import { pushToast } from '#lib/client/toasts.ts';
@@ -157,6 +159,10 @@
 	};
 
 	export let data: {
+		packetRecords: Awaited<ReturnType<typeof listEmployeeHrPackets>> | null;
+		packetRecord: Extract<Awaited<ReturnType<typeof readEmployeeHrPacket>>, { status: 200 }> | null;
+		recordPage: number;
+		correctionPage: number;
 		activeSection: EmployeeSection;
 		employee: Employee;
 		profile: EmployeeProfile;
@@ -786,6 +792,21 @@
 				{/if}
 			</section>
 		{:else if data.activeSection === 'documents' && data.hrPos}
+			{#if data.packetRecords}
+				<section class="workspace-section">
+					<header class="section-head"><h2>Packet records</h2></header>
+					<div class="record-list">
+						{#each data.packetRecords.rows as packet}<div class="record-row"><div>
+							<strong>Packet {packet.version}</strong><span>{formatStatus(packet.status)} | {formatDateTime(packet.sent_at)}</span>
+						</div><a href={`?section=documents&records_page=${data.recordPage}&packet=${encodeURIComponent(packet.id)}`}>View Record</a></div>
+						{:else}<p class="section-note">No packets.</p>{/each}
+					</div>
+					{#if data.recordPage > 0}<a href={`?section=documents&records_page=${data.recordPage - 1}`}>Previous</a>{/if}
+					{#if data.packetRecords.hasMore}<a href={`?section=documents&records_page=${data.recordPage + 1}`}>Next</a>{/if}
+					{#if data.packetRecord}<HrPacketRecord packet={data.packetRecord.packet} corrections={data.packetRecord.corrections}
+						selected={data.packetRecord.selected} activity={data.packetRecord.activity} employeeId={data.employee.id} correctionPage={data.correctionPage} />{/if}
+				</section>
+			{/if}
 			<section class="workspace-section">
 				<header class="section-head">
 					<div>

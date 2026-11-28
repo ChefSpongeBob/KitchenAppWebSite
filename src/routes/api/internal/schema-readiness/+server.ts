@@ -43,6 +43,7 @@ const REQUIRED_CORE_TABLES = [
 	'employee_onboarding_packages',
 	'employee_onboarding_items',
 	'employee_onboarding_sensitive_snapshots',
+	'employee_onboarding_revisions',
 	'employee_onboarding_template_items',
 	'employee_onboarding_invite_requirements',
 	'employee_role_permissions',
@@ -135,6 +136,12 @@ const REQUIRED_CORE_INDEXES = [
 	'idx_employee_onboarding_items_package',
 	'idx_employee_onboarding_sensitive_snapshot_item',
 	'idx_employee_onboarding_sensitive_snapshot_package',
+	'idx_employee_onboarding_package_identity',
+	'idx_employee_onboarding_revisions_packet',
+	'idx_employee_onboarding_revisions_file',
+	'idx_employee_onboarding_revisions_source_file',
+	'idx_account_audit_logs_hr_employee',
+	'idx_sensitive_audit_hr_employee',
 	'idx_employee_onboarding_template_business',
 	'idx_employee_onboarding_invite_requirements_invite',
 	'idx_employee_i9_verifications_package',
@@ -171,6 +178,9 @@ const REQUIRED_CORE_INDEXES = [
 ];
 
 const REQUIRED_CORE_COLUMNS: Record<string, string[]> = {
+  employee_onboarding_revisions: ['id', 'business_id', 'user_id', 'package_id', 'source_id', 'record_kind',
+    'file_url', 'source_file_url', 'encrypted_payload', 'payload_iv', 'key_version', 'encryption_algorithm',
+    'corrected_at', 'corrected_by', 'audit_id'],
   account_deletion_requests: ['id', 'status', 'created_at', 'reviewed_at', 'reviewed_by', 'review_revision'],
   checklist_sections: ['last_completed_run_id'],
   checklist_items: ['completed_by', 'completed_at'],

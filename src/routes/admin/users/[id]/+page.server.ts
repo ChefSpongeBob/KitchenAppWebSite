@@ -1,5 +1,6 @@
 import type { Actions, PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
+import { listEmployeeHrPackets, readEmployeeHrPacket, hrRecordPageOffset } from '#lib/server/hrPacketRecords.ts';
 import { featureAccessForLocals } from '#lib/server/featureAccess.ts';
 import {
 	approveEmployeeOnboardingPackage,
@@ -48,7 +49,7 @@ const employeeSections = [
 ] as const;
 type EmployeeSection = (typeof employeeSections)[number];
 
-export const load: PageServerLoad = async ({ locals, params, url }) => {
+export const load: PageServerLoad = async ({ locals, params, url, request }) => {
 	const db = locals.DB;
 	const businessId = locals.businessId;
 	if (!db) throw error(503, 'Database not configured.');
@@ -185,7 +186,27 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 		canManagePermissions ? loadBusinessPositions(db, businessId, true) : Promise.resolve([])
 	]);
 
+	const recordOffset = hrRecordPageOffset(url.searchParams.get('records_page'));
+	const correctionOffset = hrRecordPageOffset(url.searchParams.get('corrections_page'));
+	if (recordOffset === null || correctionOffset === null) throw error(400, 'Invalid record page.');
+	const packetRecords = canReadSensitiveProfile && activeSection === 'documents'
+		? await listEmployeeHrPackets(db, businessId, employee.id, recordOffset) : null;
+	const packageId = url.searchParams.get('packet');
+	let packetRecord = null;
+	if (packageId && activeSection === 'documents') {
+		if (!canReadSensitiveProfile) throw error(403, 'HR record access required.');
+		if (packageId.length > 128 || (url.searchParams.get('revision')?.length ?? 0) > 128) throw error(400, 'Invalid record.');
+		const result = await readEmployeeHrPacket(locals, request, employee.id, packageId,
+			url.searchParams.get('revision') ?? undefined, correctionOffset);
+		if (result.status !== 200) throw error(result.status, result.status === 409
+			? 'This record or your access changed. Refresh to continue.' : 'HR record unavailable.');
+		packetRecord = result;
+	}
 	return {
+		packetRecords,
+		packetRecord,
+		recordPage: recordOffset / 50,
+		correctionPage: correctionOffset / 50,
 		activeSection,
 		employee,
 		profile,

@@ -80,6 +80,7 @@ const TENANT_TABLES = [
   'employee_onboarding_packages',
   'employee_onboarding_items',
   'employee_onboarding_sensitive_snapshots',
+  'employee_onboarding_revisions',
   'employee_onboarding_template_items',
   'employee_pos_permissions',
   'employee_role_permissions',

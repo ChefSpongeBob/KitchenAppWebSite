@@ -1,6 +1,6 @@
 # Crimini DB And Route Inventory
 
-Updated: 2026-11-20 (schema reference through 0117; completed-checklist snapshots and reservation versions)
+Updated: 2026-11-28 (schema reference through 0119; encrypted HR correction history)
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
 
@@ -23,15 +23,15 @@ This file is the working map for DB table names, column names, and the code path
 - The creator and document routes already check names within the active business. The old global constraints contradicted those queries and blocked different restaurants from using the same titles; this is not a routing or authorization change.
 - Rebuild preserves every existing column, ID, timestamp, child item, and file reference. Only `checklist_items` and `list_items` have cascade dependencies on these parent tables; migration staging restores those rows within the transaction. No final new table, tenant, redirect, or seeded content.
 - `test:schema-namespaces` executes rollback, preservation, cross-tenant/same-tenant uniqueness, every tenant table's unique-index review, and actual schema-readiness checks. Globally unique invite codes, factory device/node serials, and global shift-reference keys remain intentional; tenant names and content are not shared.
-- `scripts/fixtures/current-schema.sql` is schema-only through 0110; the isolated test helper applies subsequent migrations through 0117. It contains no exported account/business/HR rows. Isolated test results alone do not prove live migration status; deployment and live readiness evidence stay in the local `PROJECT_HANDOFF.md`.
+- `scripts/fixtures/current-schema.sql` is schema-only through 0110; the isolated test helper applies subsequent migrations through 0119. It contains no exported account/business/HR rows. Isolated test results alone do not prove live migration status; deployment and live readiness evidence stay in the local `PROJECT_HANDOFF.md`.
 
 ## Summary
 
-- Tables inventoried: 119, including D1 migration bookkeeping (0116 adds two completed-checklist snapshot tables)
-- Tables with `business_id`: 100
+- Tables inventoried: 120, including D1 migration bookkeeping and 0119 correction history
+- Tables with `business_id`: 101
 - Tables with approved alternate tenant columns: 2
 - Approved global/system/root classifications: 22 (includes optional-context tables also counted under `business_id`; these are not disjoint totals)
-- Tables with `user_id`: 45
+- Tables with `user_id`: 46
 
 **Applied extension, 2026-11-08:** Migration `0116_checklist_completed_runs.sql` is applied locally/remotely. Both restored pre-migration backups had 117 tables and passed value-preservation, rollback and foreign-key rehearsal. Post-migration governance classifies 119 tables and production readiness reports no missing tables/indexes/columns or tenant issues. New completion fields and the two tenant-scoped snapshot tables are catalogued below. Index `idx_schedule_availability_requests_business_updated` supports the existing requests report's tenant/time predicate. Temperature history keeps using `temps`; private archives use `temperature-reports/v1/YYYY-MM-DD/{encoded-business-id}.csv` in `DOC_MEDIA`, with no temperature aggregate table. Task status remains only in `PROJECT_HANDOFF.md`.
 
@@ -1119,6 +1119,38 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `scripts/hr-onboarding-check.mjs` [reference]
   - `src/lib/server/admin.ts` [ddl, insert, select]
   - `src/lib/server/tenant.ts` [reference]
+
+### employee_onboarding_revisions
+
+**Columns**
+  - `id` TEXT (PK)
+  - `business_id` TEXT (NOT NULL)
+  - `user_id` TEXT (NOT NULL)
+  - `package_id` TEXT (NOT NULL)
+  - `source_id` TEXT (NOT NULL)
+  - `record_kind` TEXT (NOT NULL, item or i9)
+  - `file_url` TEXT (NOT NULL, DEFAULT '')
+  - `source_file_url` TEXT (NOT NULL, DEFAULT '')
+  - `encrypted_payload` TEXT (NOT NULL)
+  - `payload_iv` TEXT (NOT NULL)
+  - `payload_tag` TEXT (NOT NULL, DEFAULT '')
+  - `key_version` TEXT (NOT NULL)
+  - `encryption_algorithm` TEXT (NOT NULL)
+  - `corrected_at` INTEGER (NOT NULL)
+  - `corrected_by` TEXT (NOT NULL)
+  - `audit_id` TEXT (NOT NULL)
+
+**Code Usage**
+  - Migration `0119_employee_hr_correction_history.sql`; composite packet/tenant/person FK, source-identity guard, update prohibition and indexed file references.
+  - `src/lib/server/hrRecordHistory.ts` [encrypted insert, bounded list, authorized-caller retrieval]
+  - `src/lib/server/admin.ts` [atomic submitted-item and employer-verification correction snapshots, reference-safe cleanup]
+  - `src/lib/server/hrPacketRecords.ts` [current-authority/audited read, packet consistency guard]
+  - Indexes `idx_account_audit_logs_hr_employee` and `idx_sensitive_audit_hr_employee` support bounded per-person/packet activity retrieval; legacy reads without a packet ID are explicitly employee-scoped, never attributed to a guessed packet. No audit message bodies/IP hashes are exposed.
+  - `/admin/users/[id]?section=documents` [read-only packets/corrections]
+  - `/admin/users/[id]/packet.csv` [HR-only bounded record index, not original-form/signature certification]
+  - `/api/documents/media/[...key]` [existing sensitive-data authorization for historical files]
+  - `src/lib/server/tenant.ts`, `/api/internal/schema-readiness` [schema expectations]
+  - No expiry, automatic deletion, paid-access bypass or general Reports payload extension.
 
 ### employee_onboarding_template_items
 

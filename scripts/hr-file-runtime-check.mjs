@@ -50,7 +50,7 @@ const { outputFiles } = await build({
       if(path==='/restore') {await db.exec("UPDATE business_users SET is_active=1 WHERE user_id='owner'");return Response.json({ok:true});}
       const actor=url.searchParams.get('actor')||'owner',businessId=actor==='foreign'?'b':'a';
       const bucket={async put(...args){const result=await bindings.DOC_MEDIA.put(...args);if(pauseNext){pauseNext=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('Isolated upload pause timed out');}return result;},delete:keys=>bindings.DOC_MEDIA.delete(keys)};
-      const locals={DB:db,env:bindings,MEDIA_BUCKET:bucket,userId:actor,businessId,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'};
+      const locals={DB:db,env:{...bindings,SENSITIVE_DATA_KEY:'isolated-file-runtime-history-encryption-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},MEDIA_BUCKET:bucket,userId:actor,businessId,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'};
       if(path==='/template'||path==='/verify'||path==='/delete') {
         const form=new FormData(),pdf=name=>url.searchParams.has('invalid') ? new File(['not a PDF'],name,{type:'application/pdf'}) : pdfFile(name);
         if(path==='/template') {
@@ -116,7 +116,7 @@ try {
   assert.equal((await paused('/template',async()=>{assert.equal((await request('/template?title=Winner')).success,true);})).status,409);
   const template=await request('/inspect');assert.equal(template.template.title,'Winner');assert.equal(template.objects.length,4);assert.ok(template.objects.includes(templateKey));assert.ok(template.objects.includes(foreignKey));
   assert.equal((await paused('/verify',async()=>{assert.equal((await request('/verify?name=Winner')).success,true);})).status,409);
-  const verified=await request('/inspect');assert.equal(verified.verification.verifier_name,'Winner');assert.equal(verified.copies,1);assert.equal(verified.sensitiveAudits,1);assert.equal(verified.audits,2);assert.equal(verified.objects.length,5);assert.ok(!verified.objects.includes(i9Key));
+  const verified=await request('/inspect');assert.equal(verified.verification.verifier_name,'Winner');assert.equal(verified.copies,1);assert.equal(verified.sensitiveAudits,1);assert.equal(verified.audits,2);assert.equal(verified.objects.length,6);assert.ok(verified.objects.includes(i9Key));
   assert.equal((await paused('/verify',async()=>{await request('/revoke');})).status,409);
   const revoked=await request('/inspect');assert.deepEqual(revoked,verified);await request('/restore');
   assert.equal((await request('/verify?actor=foreign')).status,404);
@@ -124,6 +124,6 @@ try {
   const own=await response('/media');assert.equal(own.status,200);assert.equal(own.headers.get('cache-control'),'private, no-store');assert.equal(own.headers.get('x-content-type-options'),'nosniff');
   assert.equal((await response('/media?actor=manager')).status,403);assert.equal((await response('/media?foreign=1')).status,404);
   assert.equal((await request('/delete')).success,true);
-  const deleted=await request('/inspect');assert.equal(deleted.template,null);assert.equal(deleted.objects.length,4);assert.ok(deleted.objects.includes(templateKey));assert.ok(deleted.objects.includes(foreignKey));assert.deepEqual(deleted.foreignKeys,[]);
+  const deleted=await request('/inspect');assert.equal(deleted.template,null);assert.equal(deleted.objects.length,5);assert.ok(deleted.objects.includes(templateKey));assert.ok(deleted.objects.includes(foreignKey));assert.ok(deleted.objects.includes(i9Key));assert.deepEqual(deleted.foreignKeys,[]);
   console.log('PASS actual Workers/D1/R2: atomic I-9 rollback, barrier-controlled template/verification races, revoked authority, retained files, scoped deletes and private media denial');
 } finally {await runtime.dispose();}

@@ -56,6 +56,9 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
   const businessMediaPrefix = `businesses/${locals.businessId}/`;
 
   if (key.includes('/employee-onboarding/')) {
+    if (key.startsWith('businesses/') && !key.startsWith(businessMediaPrefix)) {
+      return new Response('Not found.', { status: 404, headers: { 'cache-control': 'private, no-store' } });
+    }
     let record = await locals.DB
       .prepare(
         `
@@ -63,16 +66,18 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
         FROM employee_onboarding_items
         WHERE (file_url = ? OR source_file_url = ?)
           AND business_id = ?
+        ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END
         LIMIT 1
         `
       )
-      .bind(fileUrl, fileUrl, locals.businessId)
+      .bind(fileUrl, fileUrl, locals.businessId, locals.userId)
       .first<{ user_id: string; business_id: string }>();
 
     if (!record) {
       record = await locals.DB
         .prepare(
           `
+          SELECT user_id, business_id FROM (
           SELECT user_id, business_id
           FROM employee_i9_verifications
           WHERE completed_i9_file_url = ? AND business_id = ?
@@ -80,10 +85,14 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
           SELECT user_id, business_id
           FROM employee_i9_document_copies
           WHERE file_url = ? AND business_id = ?
+          UNION ALL
+          SELECT user_id, business_id FROM employee_onboarding_revisions
+          WHERE (file_url = ? OR source_file_url = ?) AND business_id = ?
+          ) ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END
           LIMIT 1
           `
         )
-        .bind(fileUrl, locals.businessId, fileUrl, locals.businessId)
+        .bind(fileUrl, locals.businessId, fileUrl, locals.businessId, fileUrl, fileUrl, locals.businessId, locals.userId)
         .first<{ user_id: string; business_id: string }>();
     }
 

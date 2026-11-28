@@ -25,7 +25,8 @@ export function nativeDownloadUrl(value: string, localAddress: string) {
 		if (!isLocal && url.origin !== SERVER_ORIGIN) return null;
 		if (url.username || url.password) return null;
 		if (!url.pathname.startsWith('/api/documents/media/') &&
-			!/^\/reports\/(lists|schedule|requests|onboarding|waste|temperature)\.csv$/.test(url.pathname)) return null;
+			!/^\/reports\/(lists|schedule|requests|onboarding|waste|temperature)\.csv$/.test(url.pathname) &&
+			!/^\/admin\/users\/[a-zA-Z0-9_-]{1,128}\/packet\.csv$/.test(url.pathname)) return null;
 		url.hash = '';
 		return new URL(url.pathname + url.search, SERVER_ORIGIN);
 	} catch {

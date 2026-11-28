@@ -29,7 +29,7 @@ function fixture({ retainCopies = 0 } = {}) {
   const load = loadServerModules({ '#lib/server/observability.ts': { logOperationalEvent() {}, logOperationalError() {} },
     '#lib/server/operationalEvents.ts': { async recordOperationalEventBestEffort() {} } });
   const admin = load('src/lib/server/admin.ts');
-  const locals = { DB: db, env: { DB: db }, MEDIA_BUCKET: bucket, userId: 'owner', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
+  const locals = { DB: db, env: { DB: db, SENSITIVE_DATA_KEY: 'isolated-file-history-encryption-only-value', SENSITIVE_DATA_KEY_VERSION: 'fixture' }, MEDIA_BUCKET: bucket, userId: 'owner', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
   function request(fields, files = {}) {
     const form = new FormData();
     for (const [key, value] of Object.entries(fields)) form.set(key, String(value));
@@ -156,7 +156,9 @@ for (const operation of ['template', 'i9']) {
     const batch = t.db.batch;
     t.db.batch = async statements => { await batch(statements); throw Error('isolated lost commit response'); };
     assert.equal((await (operation === 'template' ? t.admin.updateEmployeeOnboardingTemplateItem(t.template(), t.locals) : t.admin.verifyEmployeeI9(t.verify(), t.locals))).success, true);
-    assert.equal(t.objects.size, 3); assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n, 1);
+    assert.equal(t.objects.size, operation === 'i9' ? 4 : 3);
+    if (operation === 'i9') assert.ok(t.objects.has(i9Key));
+    assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n, 1);
   });
   await check(operation + ' cleanup failure never misreports a committed save', async t => {
     t.bucket.delete = async () => { throw Error('isolated cleanup outage'); };
@@ -177,8 +179,9 @@ await check('I-9 accepts an explicitly authorized manager and saves all copies a
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_i9_document_copies').get().n, 2);
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_audit').get().n, 1);
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n, 1);
-  assert.ok(t.queryCount-before <= 12, 'I-9 read/write query budget');
-  assert.equal(t.objects.size, 5); assert.ok(t.objects.has(foreignKey));
+  assert.ok(t.queryCount-before <= 16, 'I-9 read/write and correction-preservation query budget');
+  assert.equal(t.objects.size, 6); assert.ok(t.objects.has(foreignKey)); assert.ok(t.objects.has(i9Key));
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_revisions').get().n, 1);
 }, { retainCopies: 1 });
 await check('I-9 rejects policy changes made during upload', async t => {
   const put=t.bucket.put; t.bucket.put=async key=>{await put(key);t.sqlite.exec('UPDATE business_hr_settings SET retain_i9_document_copies=1');};

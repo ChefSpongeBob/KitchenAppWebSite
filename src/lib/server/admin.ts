@@ -1,4 +1,5 @@
 import { dev } from '$app/env';
+import { prepareHrRevision } from '#lib/server/hrRecordHistory.ts';
 import { requireFeatureAccess } from '#lib/server/featureAccess.ts';
 import { documentFeatureKey } from '#lib/features/appFeatures.ts';
 import { fail, redirect } from '@sveltejs/kit';
@@ -343,6 +344,8 @@ export type EmployeeOnboardingState = {
   items: EmployeeOnboardingItem[];
   i9Verification: EmployeeI9Verification | null;
   history: EmployeeOnboardingPackage[];
+  historical?: boolean;
+  historyHasMore?: boolean;
 };
 
 export type EmployeeOnboardingTemplateItem = {
@@ -478,6 +481,8 @@ async function deleteUnreferencedDocumentMedia(db: D1, locals: App.Locals, busin
         AND NOT EXISTS (SELECT 1 FROM employee_compliance_documents WHERE business_id = ?1 AND file_url = candidate.value)
         AND NOT EXISTS (SELECT 1 FROM employee_i9_verifications WHERE business_id = ?1 AND completed_i9_file_url = candidate.value)
         AND NOT EXISTS (SELECT 1 FROM employee_i9_document_copies WHERE business_id = ?1 AND file_url = candidate.value)
+        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_revisions WHERE business_id = ?1
+          AND (file_url = candidate.value OR source_file_url = candidate.value))
     `).bind(businessId, JSON.stringify(urls.slice(offset, offset + 1000))).all<{ url: string }>();
     const keys = (unreferenced.results ?? []).map(row => candidates.get(row.url)!);
     if (keys.length) await locals.MEDIA_BUCKET.delete(keys.length === 1 ? keys[0] : keys);
@@ -3175,6 +3180,8 @@ export async function loadEmployeeOnboarding(
     actorPermissionTemplate?: string | null;
     actorCapabilities?: readonly import('#lib/server/permissions.ts').BusinessCapability[] | null;
     auditSensitiveRead?: boolean;
+    packageId?: string;
+    historyOffset?: number;
   } = {}
 ): Promise<EmployeeOnboardingState> {
   await ensureEmployeeOnboardingTables(db);
@@ -3204,11 +3211,12 @@ export async function loadEmployeeOnboarding(
         supersedes_package_id
       FROM employee_onboarding_packages
       WHERE user_id = ? AND business_id = ?
+        AND (?3 IS NULL OR id = ?3)
       ORDER BY COALESCE(version, 1) DESC, updated_at DESC, id DESC
       LIMIT 1
       `
     )
-    .bind(userId, businessId)
+    .bind(userId, businessId, options.packageId ?? null)
     .first<EmployeeOnboardingPackage>();
 
   if (!onboardingPackage) {
@@ -3260,7 +3268,11 @@ export async function loadEmployeeOnboarding(
     options.actorPermissionTemplate ?? null,
     options.actorCapabilities ?? null
   );
-  const rawItems = canReadSensitive ? await hydrateProfileBackedOnboardingItems(
+  const latest = options.packageId ? await db.prepare(`SELECT id FROM employee_onboarding_packages
+    WHERE business_id = ? AND user_id = ? ORDER BY COALESCE(version, 1) DESC, updated_at DESC, id DESC LIMIT 1`)
+    .bind(businessId, userId).first<{ id: string }>() : onboardingPackage;
+  const historical = latest?.id !== onboardingPackage.id;
+  const rawItems = canReadSensitive && !historical && !options.packageId ? await hydrateProfileBackedOnboardingItems(
     db, userId, businessId, items.results ?? [], onboardingPackage.id, options.env, options.actorUserId
   ) : items.results ?? [];
 
@@ -3310,10 +3322,11 @@ export async function loadEmployeeOnboarding(
         supersedes_package_id
       FROM employee_onboarding_packages
       WHERE user_id = ? AND business_id = ?
-      ORDER BY COALESCE(version, 1) DESC, updated_at DESC
+      ORDER BY COALESCE(version, 1) DESC, updated_at DESC, id DESC
+      LIMIT 51 OFFSET ?
       `
     )
-    .bind(userId, businessId)
+    .bind(userId, businessId, Math.max(0, Math.floor(options.historyOffset ?? 0)))
     .all<EmployeeOnboardingPackage>();
 
   const i9Row = canReadSensitive
@@ -3347,13 +3360,19 @@ export async function loadEmployeeOnboarding(
         .all<EmployeeI9DocumentCopy>()
     : null;
 
+  if (canReadSensitive && options.auditSensitiveRead && options.actorUserId) {
+    await writeSensitiveRecordAudit(db, { businessId, userId, actorUserId: options.actorUserId,
+      action: 'employee_onboarding_packet_read', metadata: { packageId: onboardingPackage.id, historical } });
+  }
   return {
     package: canReadSensitive ? onboardingPackage : { ...onboardingPackage, manager_note: '' },
     items: hydratedItems,
     i9Verification: i9Row
       ? { ...i9Row, document_copies: i9Copies?.results ?? [] }
       : null,
-    history: (historyRows.results ?? []).map(packet => canReadSensitive ? packet : { ...packet, manager_note: '' })
+    history: (historyRows.results ?? []).slice(0, 50).map(packet => canReadSensitive ? packet : { ...packet, manager_note: '' }),
+    historical,
+    historyHasMore: (historyRows.results?.length ?? 0) > 50
   };
 }
 
@@ -6277,7 +6296,7 @@ const onboardingItemSql = `SELECT i.*, p.status AS package_status, p.locked_at A
 type EditableOnboardingItem = EmployeeOnboardingItem & { package_status: EmployeeOnboardingPackage['status'];
   package_locked_at: number | null; proof: string };
 
-function onboardingItemCondition(item: EditableOnboardingItem) {
+function onboardingItemCondition(item: EditableOnboardingItem): { condition: string; values: (string | number | null)[] } {
   return {
     condition: `(SELECT proof FROM (${onboardingItemSql})) IS ?
       AND EXISTS (SELECT 1 FROM employee_onboarding_packages p WHERE p.id = ? AND p.business_id = ? AND p.user_id = ?
@@ -6303,9 +6322,32 @@ function prepareOnboardingItemSubmission(db: D1, item: EmployeeOnboardingItem, n
       WHERE id = ? AND business_id = ? AND user_id = ? AND ${hrFileWriteGuard}`)
       .bind(now, item.package_id, item.business_id, item.user_id, auditId),
     ...(item.form_key !== 'federal_i9' ? [] : [db.prepare(`UPDATE employee_i9_verifications SET status = 'pending',
-      attested_at = NULL, verifier_user_id = NULL, verifier_name = '', verifier_title = '', updated_at = ?
+      attested_at = NULL, verifier_user_id = NULL, verifier_name = '', verifier_title = '',
+      completed_i9_file_url = '', completed_i9_file_name = '', updated_at = ?
       WHERE business_id = ? AND user_id = ? AND package_id = ? AND ${hrFileWriteGuard}`)
       .bind(now, item.business_id, item.user_id, item.package_id, auditId)])];
+}
+
+const correctionVaultSql = `SELECT *, json_array(id, encrypted_payload, payload_iv, payload_tag,
+  key_version, encryption_algorithm, updated_at, updated_by, locked_at) AS proof
+  FROM employee_sensitive_record_vault WHERE business_id = ? AND user_id = ? AND record_scope = ? AND record_type = ?`;
+
+async function prepareI9Correction(db: D1, env: Partial<App.RuntimeEnv> | undefined,
+  businessId: string, userId: string, packageId: string, actor: string, now: number, auditId: string) {
+  const packet = await db.prepare(i9FileSnapshotSql).bind(packageId, businessId).first<{ proof: string }>();
+  const prior = await db.prepare(`SELECT * FROM employee_i9_verifications
+    WHERE business_id = ? AND user_id = ? AND package_id = ?`)
+    .bind(businessId, userId, packageId).first<EmployeeI9Verification>();
+  if (!packet) return null;
+  const copies = prior ? await db.prepare(`SELECT id, file_url, file_name, uploaded_at, uploaded_by
+    FROM employee_i9_document_copies WHERE business_id = ? AND user_id = ? AND verification_id = ? ORDER BY uploaded_at, id`)
+    .bind(businessId, userId, prior.id).all<EmployeeI9DocumentCopy>() : null;
+  const statement = prior && (prior.attested_at || prior.completed_i9_file_url || prior.status === 'verified')
+    ? await prepareHrRevision(db, env, { business_id: businessId, user_id: userId,
+    package_id: packageId, source_id: prior.id, record_kind: 'i9', file_url: prior.completed_i9_file_url,
+    source_file_url: '' }, { record: { ...prior, document_copies: copies?.results ?? [] } }, actor, now, auditId) : null;
+  return { statement, condition: `(SELECT proof FROM (${i9FileSnapshotSql})) IS ?`,
+    values: [packageId, businessId, packet.proof] };
 }
 
 export async function submitEmployeeOnboardingItem(request: Request, locals: App.Locals, env?: Partial<App.RuntimeEnv>) {
@@ -6353,6 +6395,29 @@ export async function submitEmployeeOnboardingItem(request: Request, locals: App
   const staged: string[] = [], now = Math.floor(Date.now() / 1000), auditId = crypto.randomUUID();
   let outcome: string;
   try {
+    const condition = onboardingItemCondition(item);
+    const revisions: ReturnType<D1['prepare']>[] = [];
+    if (item.submitted_at !== null || item.status === 'submitted' || item.status === 'needs_changes') {
+      const { proof: _proof, package_status: _status, package_locked_at: _lock, ...record } = item;
+      const classification = classifyOnboardingComplianceItem(item);
+      const vault = isSensitiveOnboardingFormKey(item.form_key) && classification.sensitiveScope && classification.sensitiveRecordType
+        ? await db.prepare(correctionVaultSql).bind(businessId, item.user_id,
+          classification.sensitiveScope, classification.sensitiveRecordType).first<Record<string, unknown> & { proof: string }>() : null;
+      if (classification.sensitiveScope && classification.sensitiveRecordType) {
+        condition.condition += ` AND (SELECT proof FROM (${correctionVaultSql})) IS ?`;
+        condition.values.push(businessId, item.user_id, classification.sensitiveScope, classification.sensitiveRecordType, vault?.proof ?? null);
+      }
+      revisions.push(await prepareHrRevision(db, env ?? locals.env, { business_id: businessId, user_id: item.user_id,
+        package_id: item.package_id, source_id: item.id, record_kind: 'item', file_url: item.file_url,
+        source_file_url: item.source_file_url }, { record, vault }, locals.userId, now, auditId));
+    }
+    const previousI9 = item.form_key === 'federal_i9'
+      ? await prepareI9Correction(db, env ?? locals.env, businessId, item.user_id, item.package_id, locals.userId, now, auditId) : null;
+    if (previousI9) {
+      if (previousI9.statement) revisions.push(previousI9.statement);
+      condition.condition += ` AND (${previousI9.condition})`;
+      condition.values.push(...previousI9.values);
+    }
     const uploaded = item.item_type === 'document' && hasUpload
       ? await uploadEmployeeOnboardingMedia(locals.MEDIA_BUCKET!, businessId, item.user_id, upload, staged) : null;
     const next = { ...item, file_url: uploaded?.url ?? item.file_url, file_name: uploaded && hasUpload ? upload.name : item.file_name,
@@ -6363,7 +6428,8 @@ export async function submitEmployeeOnboardingItem(request: Request, locals: App
       auditId, action: 'employee_onboarding_item_submitted', targetUserId: item.user_id,
       metadata: { packageId: item.package_id, itemId: item.id, itemType: item.item_type,
         formKey: item.form_key, sensitive: isSensitiveOnboardingFormKey(item.form_key) },
-      ...onboardingItemCondition(item), writes: () => [
+      ...condition, writes: () => [
+        ...revisions,
         ...(payload ? prepareOnboardingFormProfile(db, businessId, item.user_id, item.form_key, payload, locals.userId!, now, auditId) : []),
         ...sensitive, ...prepareOnboardingItemSubmission(db, next, now, auditId)]
     });
@@ -6555,12 +6621,14 @@ export async function verifyEmployeeI9(request: Request, locals: App.Locals) {
       url: (await uploadEmployeeOnboardingMedia(locals.MEDIA_BUCKET, businessId, packet.user_id, copy, staged)).url, name: copy.name
     });
     const now = Math.floor(Date.now() / 1000), verificationId = packet.verification_id ?? crypto.randomUUID();
+    const auditId = crypto.randomUUID();
+    const previous = await prepareI9Correction(db, locals.env, businessId, packet.user_id, packageId, authority.actor, now, auditId);
     const metadata = { packageId, documentSelection, copiesRetained: copies.length,
       everifyPhotoMatch: hrSettings.everify_participant === 1 && photoMatchingDocumentPresent };
     outcome = await commitHrFileWrite(db, request, authority, {
-      action: 'employee_i9_physically_verified', targetUserId: packet.user_id, metadata,
+      auditId, action: 'employee_i9_physically_verified', targetUserId: packet.user_id, metadata,
       condition: `(SELECT proof FROM (${i9FileSnapshotSql})) IS ?`, values: [packageId, businessId, packet.proof],
-      writes: auditId => [db.prepare(`INSERT INTO employee_i9_verifications (
+      writes: auditId => [...(previous?.statement ? [previous.statement] : []), db.prepare(`INSERT INTO employee_i9_verifications (
         id, business_id, user_id, package_id, status, examination_method,
         document_selection, photo_matching_document_present, employee_first_day, examined_at,
         verifier_user_id, verifier_name, verifier_title, attested_at,
