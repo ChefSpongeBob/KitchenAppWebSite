@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import { DELETION_REVIEW_STATUSES, type DeletionReviewStatus } from '#lib/deletionRequests.ts';
 import { requirePlatformStaff, requireStaffStepUp, STAFF_CHANGE_AUTHORITY_SQL,
   STAFF_SESSION_SECONDS, STAFF_STEP_UP_SECONDS } from '#lib/server/platformStaff.ts';
+import { deletionState, deletionPlan } from '#lib/server/accountLifecycle.ts';
 
 type ReviewRow = { id: string; email: string; workspace_name: string | null; request_scope: string;
   status: string; created_at: number; updated_at: number; review_revision: number };
@@ -67,7 +68,13 @@ export async function loadDeletionRequest(locals: App.Locals, id: string) {
   ]);
   const record = results[1].results?.[0] as ReviewDetail | undefined;
   if (!record) error(404, 'Request not found.');
-  return record;
+  const state = await deletionState(locals.DB, id);
+  if (!state) error(404, 'Request not found.');
+  const requestedBusiness = state.requested_business_id ? await locals.DB.prepare('SELECT name FROM businesses WHERE id = ?')
+    .bind(state.requested_business_id).first<{ name: string }>() : null;
+  return { ...record, lifecycle: { verifiedAt: state.identity_verified_at, fulfilledAt: state.fulfilled_at,
+    requestedBusinessName: requestedBusiness?.name ?? null,
+    noticeStatus: state.notice_status, plan: await deletionPlan(locals.DB, state) } };
 }
 
 export async function reviewDeletionRequest(locals: App.Locals, id: string, input: FormData) {
@@ -75,12 +82,12 @@ export async function reviewDeletionRequest(locals: App.Locals, id: string, inpu
   requestId(id);
   const revision = Number(input.get('review_revision'));
   const status = String(input.get('status') ?? '');
-  if (!Number.isSafeInteger(revision) || revision < 1 || !validStatus(status)) error(400, 'Refresh the request and choose a status.');
+  if (!Number.isSafeInteger(revision) || revision < 1 || !validStatus(status) || status === 'fulfilled') error(400, 'Refresh the request and choose a status.');
   const auditId = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
   const result = await locals.DB.batch([
     locals.DB.prepare(`UPDATE account_deletion_requests SET status = ?, review_revision = review_revision + 1,
         reviewed_at = ?, reviewed_by = ?, updated_at = MAX(updated_at, ?)
-      WHERE id = ? AND review_revision = ? AND ${STAFF_CHANGE_AUTHORITY_SQL}`)
+      WHERE id = ? AND review_revision = ? AND fulfilled_at IS NULL AND ${STAFF_CHANGE_AUTHORITY_SQL}`)
       .bind(status, now, locals.userId!, now, id, revision, ...bindings(locals, now, true)),
     locals.DB.prepare(`INSERT INTO platform_staff_audit (id, actor_user_id, action, business_id, reason, created_at)
       SELECT ?, ?, 'deletion_request_reviewed', requester_business_id, ?, ? FROM account_deletion_requests

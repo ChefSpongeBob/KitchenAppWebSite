@@ -134,7 +134,9 @@ function applySecurityHeaders(response: Response, nativeLoginChallenge = false) 
 			...(dev ? [] : ['upgrade-insecure-requests'])
 		].join('; ')
 	);
-	response.headers.set('referrer-policy', nativeLoginChallenge ? 'no-referrer' : 'strict-origin-when-cross-origin');
+	if (nativeLoginChallenge || response.headers.get('referrer-policy') !== 'no-referrer') {
+		response.headers.set('referrer-policy', nativeLoginChallenge ? 'no-referrer' : 'strict-origin-when-cross-origin');
+	}
 	response.headers.set(
 		'permissions-policy',
 		'camera=(), geolocation=(), microphone=(), payment=(self)'
@@ -191,7 +193,8 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		pathname === '/privacy' ||
 		pathname === '/terms' ||
 		pathname === '/billing-terms' ||
-		pathname === '/account-deletion';
+		pathname === '/account-deletion' ||
+    pathname === '/ownership-transfer';
 
 	const isPublicApiRoute =
 		pathname.startsWith('/api/internal/schema-readiness') ||
@@ -201,6 +204,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		pathname.startsWith('/api/billing/app-store-notifications') ||
 		pathname.startsWith('/api/billing/google-play-notifications');
 	const isBillingRoute = pathname === '/billing' || pathname.startsWith('/billing/');
+	const isAccountLifecycleRoute = pathname === '/account-deletion' || pathname === '/ownership-transfer';
 	const isBillingRecoveryApiRoute =
 		pathname === '/api/billing/products' ||
 		pathname === '/api/billing/status' ||
@@ -208,7 +212,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 	const isBillingRecoveryRoute = isBillingRoute || isBillingRecoveryApiRoute;
 	const isWorkspaceSwitchRoute = pathname === '/workspace/switch';
 	const isWorkspaceSelectionRoute = pathname === '/workspace' || isWorkspaceSwitchRoute;
-	const isAccessRecoveryRoute = isBillingRecoveryRoute || isWorkspaceSelectionRoute;
+	const isAccessRecoveryRoute = isBillingRecoveryRoute || isWorkspaceSelectionRoute || isAccountLifecycleRoute;
 
 	const isPrivateRoute = !isAuthRoute && !isPublicMarketingRoute && !isPublicApiRoute;
 	if (!isPublicApiRoute && !isTrustedStateChangingRequest(event.request, event.url)) {
@@ -249,6 +253,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		response.headers.set('cache-control', 'no-store, no-cache, must-revalidate, max-age=0');
 		response.headers.set('pragma', 'no-cache');
 		response.headers.set('expires', '0');
+		if (event.url.searchParams.has('lifecycle')) response.headers.set('referrer-policy', 'no-referrer');
 		return applySecurityHeaders(response);
 	};
 	const resolvePublicOrAuthRoute = async () =>
@@ -471,7 +476,7 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 			requestedBusinessId
 		);
 		if (!existingBusinessContext && !dev) {
-			if (isAuthRoute || isWorkspaceSelectionRoute) {
+			if (isAuthRoute || isWorkspaceSelectionRoute || isAccountLifecycleRoute) {
 				event.locals.userId = session.found_user_id;
 				event.locals.sessionId = session.id;
 				event.locals.userRole = 'user';

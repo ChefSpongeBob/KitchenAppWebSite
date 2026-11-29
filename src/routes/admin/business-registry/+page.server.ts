@@ -77,6 +77,8 @@ export const load: PageServerLoad = async ({ locals }) => {
       registry: emptyRegistry,
       timeZones: businessTimeZoneOptions(),
       billing: null,
+      businessId: locals.businessId ?? null,
+      canTransferOwnership: locals.businessRole === 'owner',
       canManageBilling
     };
   }
@@ -205,6 +207,8 @@ export const load: PageServerLoad = async ({ locals }) => {
       timeZone: business?.time_zone ?? 'UTC'
     } satisfies RegistryPayload,
     billing,
+    businessId: locals.businessId,
+    canTransferOwnership: locals.businessRole === 'owner',
     canManageBilling
   };
 };

@@ -101,7 +101,7 @@ try {
   await archive.archiveTemperatureReadings(storage.bucket,'b',[{...incoming,id:900003,ts:now-62*86400}],now-62*86400);
   storage.objects.set('businesses/a/documents/keep.pdf',{body:'fixture',etag:'keep'});
   const currentKeys=[...storage.objects.keys()].filter(key=>key.startsWith('temperature-reports/')&&!key.includes(new Date((now-62*86400)*1000).toISOString().slice(0,10)));
-  assert.equal(await archive.cleanupTemperatureArchives(storage.bucket,now),1);
+  assert.equal(await archive.cleanupTemperatureArchives(storage.bucket,db,now),1);
   assert.ok(currentKeys.every(key=>storage.objects.has(key)));assert.ok(storage.objects.has('businesses/a/documents/keep.pdf'));
   assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(),[]);
   console.log('PASS automatic 60-day archive cleanup affects only expired temperature files, not current archives or documents');

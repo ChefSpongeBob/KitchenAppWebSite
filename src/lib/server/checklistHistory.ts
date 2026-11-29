@@ -1,3 +1,5 @@
+import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
+
 type DB = App.RuntimeEnv['DB'];
 
 export const CHECKLIST_HISTORY_SECONDS = 60 * 86_400;
@@ -42,10 +44,12 @@ export async function cleanupChecklistHistory(db: DB, now = Math.floor(Date.now(
   const cutoff = now - CHECKLIST_HISTORY_SECONDS;
   const result = await db.batch([
     db.prepare(`DELETE FROM checklist_completed_runs WHERE id IN (
-      SELECT id FROM checklist_completed_runs WHERE submitted_at < ? ORDER BY submitted_at LIMIT 250
+      SELECT id FROM checklist_completed_runs WHERE submitted_at < ?
+        AND ${workspaceExpiryAllowed('checklist_completed_runs.business_id')} ORDER BY submitted_at LIMIT 250
     )`).bind(cutoff),
     db.prepare(`DELETE FROM list_item_activity_events WHERE id IN (
-      SELECT id FROM list_item_activity_events WHERE domain = 'checklists' AND occurred_at < ? ORDER BY occurred_at LIMIT 1000
+      SELECT id FROM list_item_activity_events WHERE domain = 'checklists' AND occurred_at < ?
+        AND ${workspaceExpiryAllowed('list_item_activity_events.business_id')} ORDER BY occurred_at LIMIT 1000
     )`).bind(cutoff)
   ]);
   return { runs: result[0].meta.changes, events: result[1].meta.changes };

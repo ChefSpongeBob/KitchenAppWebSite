@@ -66,6 +66,7 @@ const TENANT_TABLES = [
   'business_position_permissions',
   'business_lifecycle_snapshots',
   'business_users',
+  'business_ownership_transfers',
   'employee_certifications',
   'employee_compliance_documents',
   'employee_compliance_requirements',

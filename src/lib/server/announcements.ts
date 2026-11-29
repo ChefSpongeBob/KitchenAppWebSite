@@ -1,4 +1,5 @@
 import { dev } from '$app/env';
+import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
 
 export type HomepageAnnouncement = {
   content: string;
@@ -116,7 +117,8 @@ async function cleanupAnnouncementHistory(
   if (!force && now - lastCleanupAt < ANNOUNCEMENT_HISTORY_CLEANUP_INTERVAL_SECONDS) return;
   const cutoff = now - ANNOUNCEMENT_HISTORY_RETENTION_SECONDS;
   await db
-    .prepare(`DELETE FROM announcement_history WHERE business_id = ? AND created_at < ?`)
+    .prepare(`DELETE FROM announcement_history WHERE business_id = ? AND created_at < ?
+      AND ${workspaceExpiryAllowed('announcement_history.business_id')}`)
     .bind(businessId, cutoff)
     .run();
   lastHistoryCleanupAtByBusiness.set(businessId, now);

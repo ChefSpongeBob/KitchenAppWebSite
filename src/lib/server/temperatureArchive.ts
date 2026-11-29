@@ -1,5 +1,6 @@
 import { csvEscape, parseCsv } from '#lib/server/csv.ts';
 import { TEMPERATURE_ARCHIVE_SECONDS } from '#lib/temperatureTiming.ts';
+import { heldWorkspaceBusinesses } from '#lib/server/recordHolds.ts';
 
 type Bucket = NonNullable<App.RuntimeEnv['DOC_MEDIA']>;
 export type ArchivedTemperatureReading = {
@@ -35,11 +36,11 @@ export function readTemperatureArchive(text: string): ArchivedTemperatureReading
 }
 
 export async function archiveTemperatureReadings(
-  bucket: Bucket, businessId: string, readings: ArchivedTemperatureReading[], now = Math.floor(Date.now() / 1000)
+  bucket: Bucket, businessId: string, readings: ArchivedTemperatureReading[], _now = Math.floor(Date.now() / 1000)
 ) {
   const days = new Map<string, ArchivedTemperatureReading[]>();
   for (const reading of readings) {
-    if (reading.ts < now - TEMPERATURE_ARCHIVE_SECONDS) continue;
+    // Expiration belongs to hold-aware cleanup, not live-reading rotation.
     const day = dayFor(reading.ts);
     const group = days.get(day) ?? []; group.push(reading); days.set(day, group);
   }
@@ -79,13 +80,32 @@ export async function visitTemperatureArchives(
   }
 }
 
-export async function cleanupTemperatureArchives(bucket: Bucket, now = Math.floor(Date.now() / 1000)) {
+export async function cleanupTemperatureArchives(
+  bucket: Bucket, db: App.RuntimeEnv['DB'], now = Math.floor(Date.now() / 1000)
+) {
   const cutoffDay = dayFor(now - TEMPERATURE_ARCHIVE_SECONDS);
-  const page = await bucket.list({ prefix: PREFIX, limit: 1000 });
-  const expired = page.objects.filter(object => {
-    const match = object.key.slice(PREFIX.length).match(/^(\d{4}-\d{2}-\d{2})\//);
-    return match && match[1] < cutoffDay;
-  }).map(object => object.key);
-  if (expired.length) await bucket.delete(expired);
-  return expired.length;
+  let removed = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: PREFIX, limit: 1000, ...(cursor ? { cursor } : {}) });
+    const candidates: { key: string; businessId: string }[] = [];
+    let reachedCurrent = false;
+    for (const object of page.objects) {
+      const match = object.key.slice(PREFIX.length).match(/^(\d{4}-\d{2}-\d{2})\/([^/]+)\.csv$/);
+      if (!match) continue;
+      if (match[1] >= cutoffDay) { reachedCurrent = true; break; }
+      let businessId: string;
+      try { businessId = decodeURIComponent(match[2]); } catch { continue; }
+      if (businessId && object.key === keyFor(businessId, match[1])) candidates.push({ key: object.key, businessId });
+    }
+    if (candidates.length) {
+      // One indexed, bound lookup per page, immediately before storage deletion; errors fail closed.
+      const held = await heldWorkspaceBusinesses(db, [...new Set(candidates.map(row => row.businessId))]);
+      const expired = candidates.filter(row => !held.has(row.businessId)).slice(0, 1000 - removed).map(row => row.key);
+      if (expired.length) { await bucket.delete(expired); removed += expired.length; }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+    if (reachedCurrent) break;
+  } while (cursor && removed < 1000);
+  return removed;
 }

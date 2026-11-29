@@ -8,6 +8,7 @@
 	import AppInstallCard from '#lib/components/ui/AppInstallCard.svelte';
 	import AuthShell from '#lib/components/ui/AuthShell.svelte';
 	import StaffAuthShell from '#lib/components/staff/StaffAuthShell.svelte';
+	import { lifecycleLoginQuery } from '#lib/lifecycleLinks.ts';
 
 	export let form:
 		| {
@@ -59,8 +60,9 @@
 	$: turnstileSiteKey = data?.turnstileSiteKey ?? '';
 	$: registrationComplete = !staffLogin && $page.url.searchParams.get('registered') === 'success';
 	$: inviteCode = $page.url.searchParams.get('invite') ?? '';
-	$: loginAction = staffLogin ? '?/login&staff=1' : `?/login${inviteCode ? `&invite=${encodeURIComponent(inviteCode)}` : ''}`;
-	$: notYouAction = staffLogin ? '?/not_you&staff=1' : `?/not_you${inviteCode ? `&invite=${encodeURIComponent(inviteCode)}` : ''}`;
+	$: lifecycleQuery = lifecycleLoginQuery($page.url);
+	$: loginAction = staffLogin ? '?/login&staff=1' : `?/login${inviteCode ? `&invite=${encodeURIComponent(inviteCode)}` : ''}${lifecycleQuery}`;
+	$: notYouAction = staffLogin ? '?/not_you&staff=1' : `?/not_you${inviteCode ? `&invite=${encodeURIComponent(inviteCode)}` : ''}${lifecycleQuery}`;
 	$: seededEmail = form?.email ?? '';
 	$: if (seededEmail !== lastSeededEmail) {
 		emailValue = seededEmail;

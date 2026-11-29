@@ -1,5 +1,6 @@
 import { sha256Hex } from '#lib/server/auth.ts';
 import { safeLogPath } from '#lib/server/observability.ts';
+import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
 
 type DB = App.RuntimeEnv['DB'];
 export const DIAGNOSTIC_ISSUE_DAYS = 14;
@@ -91,10 +92,12 @@ export async function cleanupPlatformDiagnostics(db: DB, now = Math.floor(Date.n
   for (let batch = 0; batch < 10; batch++) {
     const result = await db.batch([
       db.prepare(`DELETE FROM platform_diagnostic_issues WHERE id IN
-        (SELECT id FROM platform_diagnostic_issues WHERE last_seen_at < ? ORDER BY last_seen_at LIMIT 2000)`)
+        (SELECT id FROM platform_diagnostic_issues WHERE last_seen_at < ?
+          AND ${workspaceExpiryAllowed('platform_diagnostic_issues.business_id')} ORDER BY last_seen_at LIMIT 2000)`)
         .bind(now - DIAGNOSTIC_ISSUE_DAYS * 86400),
       db.prepare(`DELETE FROM platform_request_metrics WHERE (scope_key, bucket) IN
-        (SELECT scope_key, bucket FROM platform_request_metrics WHERE bucket < ? ORDER BY bucket LIMIT 2000)`)
+        (SELECT scope_key, bucket FROM platform_request_metrics WHERE bucket < ?
+          AND ${workspaceExpiryAllowed('platform_request_metrics.business_id')} ORDER BY bucket LIMIT 2000)`)
         .bind(Math.floor((now - DIAGNOSTIC_METRIC_DAYS * 86400) / 3600) * 3600)
     ]);
     summary.issuesRemoved += result[0].meta.changes;

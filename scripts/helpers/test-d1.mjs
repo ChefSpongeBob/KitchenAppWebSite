@@ -33,6 +33,7 @@ export function createTestD1(source) {
       sqlite.exec(readFileSync('migrations/0117_staff_reservation_versions.sql', 'utf8'));
       sqlite.exec(readFileSync('migrations/0118_staff_deletion_review.sql', 'utf8'));
       sqlite.exec(readFileSync('migrations/0119_employee_hr_correction_history.sql', 'utf8'));
+      sqlite.exec(readFileSync('migrations/0120_verified_account_lifecycle.sql', 'utf8'));
       sqlite.exec('COMMIT');
     } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   }

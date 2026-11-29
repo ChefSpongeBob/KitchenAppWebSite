@@ -84,6 +84,7 @@ const alternateTenantColumns = new Map([
 ]);
 
 const approvedGlobalTables = new Map([
+  ['privacy_record_holds', 'platform-owner-only legal/retention holds with explicit user OR restaurant scope; never tenant-backfilled'],
   ['platform_staff_members', 'explicit platform authority independent of tenant roles'],
   ['platform_staff_step_up', 'session-bound platform password and email verification; no tenant credentials or HR data'],
   ['platform_staff_email_challenges', 'short-lived session-bound staff email verification; no restaurant access or HR data'],

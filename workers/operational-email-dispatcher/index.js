@@ -112,7 +112,7 @@ export default {
       jobs.push(dispatchTemperatureAlerts(env));
     }
     if (scheduledMinute % 60 === 0 && env.DB) {
-      if (env.DOC_MEDIA) jobs.push(cleanupTemperatureArchives(env.DOC_MEDIA)
+      if (env.DOC_MEDIA) jobs.push(cleanupTemperatureArchives(env.DOC_MEDIA, env.DB)
         .catch(() => console.warn('Temperature archive cleanup unavailable.')));
       jobs.push(cleanupChecklistHistory(env.DB)
         .catch(() => console.warn('Checklist history cleanup unavailable.')));

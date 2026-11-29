@@ -14,6 +14,32 @@ export type EmailSendResult = {
   id?: string;
 };
 
+export async function sendLifecycleEmail({ env, origin, to, kind, reference, path }: {
+  env?: EmailEnv | null; origin: string; to: string | string[]; reference: string; path?: string;
+  kind: 'deletion_verification' | 'deletion_complete' | 'ownership_invitation' | 'ownership_complete';
+}) {
+  const messages = {
+    deletion_verification: { title: 'Confirm your deletion request',
+      body: 'Sign in with the account that made this request, then confirm it with your current password. This link expires in 24 hours. Opening the link does not delete anything.',
+      action: 'Review request' },
+    deletion_complete: { title: 'Your Crimini account has been deleted',
+      body: 'Your login, saved sign-in devices and personal app preferences have been removed. Restaurant-owned employment, business and audit records remain restricted to their applicable purpose. The deletion-request record is retained for request handling and audit. Store subscriptions are not canceled by account deletion.',
+      action: 'Account deletion information' },
+    ownership_invitation: { title: 'Confirm restaurant ownership',
+      body: 'A restaurant owner has requested to transfer their owner access to you. Sign in with your existing account to review and accept. The previous owner will become a manager. This link expires in 24 hours. Store purchases are not reassigned by this transfer.',
+      action: 'Review transfer' },
+    ownership_complete: { title: 'Restaurant ownership updated',
+      body: 'The requested ownership transfer is complete. The accepting member is now an owner and the previous owner is a manager. Other restaurants and existing store purchases are unchanged.',
+      action: 'Open Crimini' }
+  };
+  const message = messages[kind];
+  const url = getAppBaseUrl(origin, env) + (path ?? (kind === 'deletion_complete' ? '/account-deletion' : '/app'));
+  return sendTransactionalEmail({ env, to, subject: message.title,
+    html: renderCriminiEmail({ title: message.title, body: message.body, actionLabel: message.action, actionUrl: url }),
+    text: `${message.title}\n\n${message.body}\n\n${message.action}: ${url}`,
+    idempotencyKey: `lifecycle/${kind}/${reference}`, sensitive: true });
+}
+
 function trimTrailingSlash(value: string) {
   return value.replace(/\/+$/, '');
 }
@@ -432,6 +458,7 @@ export async function sendAccountDeletionRequestEmail({
 }) {
   const baseUrl = getAppBaseUrl(origin, env);
   const supportUrl = `${baseUrl}/support`;
+  const reviewUrl = `${baseUrl}/account-deletion?request=${encodeURIComponent(requestId)}`;
   const scopeLabel = requestScope === 'workspace' ? 'workspace' : 'account';
   const workspaceText = workspaceName?.trim() ? ` for ${workspaceName.trim()}` : '';
 
@@ -443,8 +470,8 @@ export async function sendAccountDeletionRequestEmail({
       eyebrow: 'Deletion Request',
       title: 'We received your request',
       body: `Your ${scopeLabel} deletion request${workspaceText} is now pending review. We will contact you if verification or additional information is needed.`,
-      actionLabel: 'Contact support',
-      actionUrl: supportUrl
+      actionLabel: 'Review request',
+      actionUrl: reviewUrl
     }),
     text: [
       'We received your Crimini deletion request.',
@@ -452,6 +479,7 @@ export async function sendAccountDeletionRequestEmail({
       `Your ${scopeLabel} deletion request${workspaceText} is now pending review.`,
       'We will contact you if verification or additional information is needed.',
       '',
+      `Review request: ${reviewUrl}`,
       `Support: ${supportUrl}`
     ].join('\n'),
     idempotencyKey: `account-deletion/${requestId}`

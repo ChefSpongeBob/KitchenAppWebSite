@@ -1,15 +1,11 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import Layout from '#lib/components/ui/Layout.svelte';
-
-	export let form:
-		| {
-				success?: boolean;
-				error?: string;
-				email?: string;
-				workspaceName?: string;
-		  }
-		| undefined;
+  import type { PageData } from './$types';
+  export let data: PageData;
+  export let form: { error?: string; success?: boolean; email?: string; workspaceName?: string;
+    requestId?: string; verificationSent?: boolean; verified?: boolean } | null | undefined;
+  let requestScope = 'user';
 </script>
 
 <svelte:head>
@@ -18,13 +14,14 @@
 		name="description"
 		content="Request deletion of a Crimini user account or an authorized business workspace."
 	/>
+  <meta name="robots" content="noindex" />
 </svelte:head>
 
 <Layout>
 	<section class="legal-page">
 		<p class="eyebrow">Crimini</p>
 		<h1>Account Deletion</h1>
-		<p class="updated">Updated November 26, 2026</p>
+		<p class="updated">Updated November 28, 2026</p>
 
 		<div class="legal-section intro-section">
 			<h2>Delete An Account Or Workspace</h2>
@@ -35,16 +32,49 @@
 			</p>
 		</div>
 
+    {#if data.hasRequest}
+      <section class="legal-section">
+        <h2>Confirm Request</h2>
+        {#if form?.error}<p class="notice error" role="alert">{form.error}</p>{/if}
+        {#if !data.account}
+          <a href={data.loginPath}>Sign In to Continue</a>
+        {:else if !data.verification}
+          <p>This request is unavailable for the signed-in account.</p>
+        {:else if data.verification.verified || form?.verified}
+          <p>Identity verified. Your request is awaiting review.</p>
+        {:else}
+          {#if data.verification.businessName}<h3>{data.verification.businessName}</h3>{/if}
+          <p>{data.verification.scope === 'workspace' ? 'Restaurant deletion requires a separate retention review.' : 'Account deletion removes your login across all restaurants. Required employer records are retained.'}</p>
+          {#if data.code}
+            <form method="POST" class="request-form" use:enhance>
+              <input type="hidden" name="intent" value="confirm" />
+              <input type="hidden" name="request_id" value={data.verification.id} />
+              <input type="hidden" name="code" value={data.code} />
+              <label>Current Password<input type="password" name="password" autocomplete="current-password" required /></label>
+              <button type="submit">Confirm Request</button>
+            </form>
+          {/if}
+          <form method="POST" class="request-form" use:enhance>
+            <input type="hidden" name="intent" value="send_verification" />
+            <input type="hidden" name="request_id" value={data.verification.id} />
+            <button type="submit">{data.code ? 'Send New Verification Email' : 'Send Verification Email'}</button>
+          </form>
+          {#if form?.verificationSent}<p role="status">Verification email sent.</p>{/if}
+        {/if}
+      </section>
+    {:else}
 		<form method="POST" class="request-form" use:enhance>
 			{#if form?.success}
 				<p class="notice success">Request received for review.</p>
+        {#if form.verificationSent}<p role="status">Check your email to confirm the request.</p>{/if}
+        {#if form.requestId}<a href={`/account-deletion?request=${encodeURIComponent(form.requestId)}`}>Verify Request</a>{/if}
 			{:else if form?.error}
 				<p class="notice error">{form.error}</p>
 			{/if}
 
 			<label>
 				<span>Email</span>
-				<input name="email" type="email" value={form?.email ?? ''} autocomplete="email" required />
+				<input name="email" type="email" value={form?.email ?? data.account?.email ?? ''} autocomplete="email" required />
 			</label>
 
 			<label>
@@ -58,11 +88,17 @@
 
 			<label>
 				<span>Request Type</span>
-				<select name="request_scope">
+				<select name="request_scope" bind:value={requestScope}>
 					<option value="user">My user account</option>
 					<option value="workspace">Entire business workspace</option>
 				</select>
 			</label>
+      {#if requestScope === 'workspace' && data.account}
+        <label><span>Restaurant</span><select name="business_id" required>
+          <option value="">Choose Restaurant</option>
+          {#each data.ownedBusinesses as business (business.id)}<option value={business.id}>{business.name}</option>{/each}
+        </select></label>
+      {/if}
 
 			<label>
 				<span>Details</span>
@@ -75,6 +111,7 @@
 
 			<button type="submit">Submit Request</button>
 		</form>
+    {/if}
 
 		<div class="legal-section">
 			<h2>Verification And Timing</h2>
@@ -100,6 +137,7 @@
 				other tenant data where deletion is legally and operationally allowed.
 			</p>
 			<p>It does not delete shared accounts or records belonging to other restaurants.</p>
+			<p>Deleting a user account removes that login across all restaurants. A minimal retired reference remains where needed to keep retained restaurant records connected; it cannot be used to sign in or reactivated. Restaurant owners must <a href="/ownership-transfer">transfer ownership</a> before deleting their account.</p>
 		</div>
 
 		<div class="legal-section">
@@ -110,6 +148,7 @@
 				applicable purpose and deleted or de-identified when that purpose ends. Backup copies may
 				remain until the normal backup cycle completes.
 			</p>
+      <p>Full restaurant deletion remains unavailable until applicable retention requirements and any legal holds have been reviewed. A review status of Closed is not confirmation of deletion.</p>
 		</div>
 
 		<div class="legal-section">

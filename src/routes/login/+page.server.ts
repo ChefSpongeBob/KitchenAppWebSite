@@ -27,6 +27,7 @@ import { getTurnstileSiteKey, validateTurnstileSubmission } from '#lib/server/tu
 import type { PageServerLoad } from './$types';
 import { findPlatformStaff } from '#lib/server/platformStaff.ts';
 import { beginStaffEmailChallenge } from '#lib/server/platformStaffEmail.ts';
+import { lifecycleReturnPath, lifecycleLoginQuery } from '#lib/lifecycleLinks.ts';
 
 const GENERIC_LOGIN_ERROR = 'We could not sign you in with those details. Check your email and password and try again.';
 
@@ -41,6 +42,8 @@ async function resolvePostLoginPath(
 	}
 	const inviteCode = normalizeInvitationCode(url?.searchParams.get('invite'));
 	if (inviteCode) return invitationRegistrationPath(inviteCode);
+	const lifecyclePath = lifecycleReturnPath(url?.searchParams.get('lifecycle') ?? null);
+	if (lifecyclePath) return lifecyclePath;
 	const memberships = await loadUserBusinessMemberships(db, userId);
 	if (memberships.length > 1) return '/workspace';
 	if (memberships.length === 0) return '/workspace';
@@ -186,7 +189,7 @@ export const actions: Actions = {
 		await revokeActiveSession(locals.DB, cookies, request);
 		const inviteCode = normalizeInvitationCode(url.searchParams.get('invite'));
 		if (inviteCode && url.searchParams.get('staff') !== '1') throw redirect(303, invitationLoginPath(inviteCode));
-		throw redirect(303, url.searchParams.get('staff') === '1' ? '/login?staff=1&switch=1' : '/login?switch=1');
+		throw redirect(303, url.searchParams.get('staff') === '1' ? '/login?staff=1&switch=1' : '/login?switch=1' + lifecycleLoginQuery(url));
 	},
 	login: async ({ request, cookies, locals, getClientAddress, url }) => {
 		let email = '';

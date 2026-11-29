@@ -82,7 +82,12 @@ const publicPages = {};
 for (const route of ['privacy', 'terms', 'billing-terms', 'account-deletion', 'about', 'support']) {
   publicPages[route] = component(read(`src/routes/${route}/+page.svelte`), dependencies).default;
 }
-const pageText = (route, props = {}) => render(publicPages[route], { props }).body
+const anonymousDeletionData = await load('src/routes/account-deletion/+page.server.ts').load({
+  locals: {}, url: new URL('https://criminiops.com/account-deletion'), setHeaders() {}
+});
+const pageText = (route, props = {}) => render(publicPages[route], { props: {
+  ...(route === 'account-deletion' ? { data: anonymousDeletionData } : {}), ...props
+} }).body
   .replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 const privacyText = pageText('privacy');
 assert.ok(privacyText.includes(company));
@@ -115,6 +120,7 @@ assert.match(deletionText, /within 30 days/);
 assert.match(pageText('account-deletion', { form: { success: true } }), /Request received for review/);
 assert.doesNotMatch(pageText('account-deletion', { form: { success: true } }), /Check your email for confirmation/);
 const errorHtml = render(publicPages['account-deletion'], { props: {
+  data: anonymousDeletionData,
   form: { error: '<script>untrusted request</script>', email: 'employee@example.invalid', workspaceName: '<Restaurant>' }
 } }).body;
 assert.match(errorHtml, /&lt;script>untrusted request&lt;\/script>/);

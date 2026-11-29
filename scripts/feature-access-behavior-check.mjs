@@ -114,11 +114,11 @@ try {
     const event = { url, request: new Request(url, { method: options.method ?? 'GET', headers: { origin: url.origin } }), locals: {}, cookies: {
       serialize: serializeTestCookie, get: key => values.get(key), set: (key, value) => values.set(key, value), delete: key => values.delete(key)
     } };
-    const response = await handle({ event, resolve: async () => { resolved = true; return new Response('Resolved'); } });
+    const response = await handle({ event, resolve: async () => { resolved = true; return new Response('Resolved', { headers: options.responseHeaders }); } });
     if (resolved) assert.equal(response.status, 200);
     else assert.ok([303, 403].includes(response.status), `${path} must redirect or explicitly deny access, not fail`);
     if (response.status === 303) assert.ok(response.headers.get('location'));
-    return { resolved, event };
+    return { resolved, event, response };
   };
   const gatedPaths = ['/schedule', '/my-schedule', '/admin/schedule', '/admin/schedule/settings', '/todo', '/todo/log', '/whiteboard', '/api/whiteboard', '/temper', '/api/temps', '/admin/sensors',
     '/lists', '/lists/preplists/daily', '/recipes', '/docs', '/menu', '/specials', '/vendors', '/admin/vendors', '/conversions', '/tools/food-cost', '/tools/safety-healthcode', '/tools/waste',
@@ -142,7 +142,30 @@ try {
     }
   }
   inventory();
-  const publicPages = new Set(['/', '/about', '/account-deletion', '/billing-terms', '/features', '/how-it-works', '/pricing', '/privacy', '/support', '/terms']);
+  const ownershipPage = load('src/routes/ownership-transfer/+page.server.ts');
+  const anonymousOwnership = await ownershipPage.load({ locals: {}, url: new URL('https://criminiops.com/ownership-transfer?transfer=private&code=private'), setHeaders(headers) {
+    assert.equal(headers['cache-control'], 'private, no-store');
+    assert.equal(headers['referrer-policy'], 'no-referrer');
+  } });
+  assert.equal(anonymousOwnership.signedIn, false);
+  assert.equal(anonymousOwnership.transfer, null);
+  assert.equal(anonymousOwnership.workspace, null);
+  assert.equal(anonymousOwnership.code, null);
+  assert.deepEqual(anonymousOwnership.businesses, []);
+  for (const intent of ['begin', 'accept', 'cancel']) {
+    const denial = await ownershipPage.actions.default({ locals: {},
+      request: formRequest({ intent, business_id: 'a', transfer_id: 'private', code: 'private', password: 'untrusted', confirm: 'ACCEPT' }, '/ownership-transfer'),
+      url: new URL('https://criminiops.com/ownership-transfer') });
+    assert.equal(denial.status, 401, 'Anonymous ownership mutations must require sign-in');
+  }
+  // This account-rights shell is public; its data and every mutation require live authority.
+  const publicPages = new Set(['/', '/about', '/account-deletion', '/ownership-transfer', '/billing-terms', '/features', '/how-it-works', '/pricing', '/privacy', '/support', '/terms']);
+  for (const path of ['/account-deletion', '/ownership-transfer']) {
+    const { response } = await probe(path, { anonymous: true, responseHeaders: { 'referrer-policy': 'no-referrer', 'cache-control': 'private, no-store' } });
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer', 'Global defaults cannot weaken a private confirmation policy');
+    assert.match(response.headers.get('cache-control'), /no-store/);
+  }
+  assert.equal((await probe('/login?lifecycle=%2Fownership-transfer%3Fbusiness%3Da', { anonymous: true })).response.headers.get('referrer-policy'), 'no-referrer');
   const publicService = path => /^\/api\/internal\//.test(path) || /^\/api\/billing\/(app-store-notifications|google-play-notifications)$/.test(path);
   let protectedRoutes = 0;
   for (const path of routePaths) {

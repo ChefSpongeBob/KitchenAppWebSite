@@ -40,6 +40,8 @@
       registeredSensors: number;
     } | null;
     canManageBilling: boolean;
+    businessId?: string | null;
+    canTransferOwnership?: boolean;
   };
 
   let registry: RegistryData = { ...data.registry };
@@ -258,6 +260,11 @@
       <p class="save-message">{registryMessage}</p>
     {/if}
 
+    {#if data.canTransferOwnership && data.businessId}
+      <section class="billing-section"><header class="section-heading"><h2>Ownership</h2>
+        <a href={`/ownership-transfer?business=${encodeURIComponent(data.businessId)}`}>Transfer Ownership</a>
+      </header></section>
+    {/if}
     {#if data.canManageBilling && data.billing}
       <section class="billing-section">
         <header class="section-heading">

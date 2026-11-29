@@ -2,6 +2,7 @@ import { dev } from '$app/env';
 import type { AppFeatureKey } from '#lib/features/appFeatures.ts';
 import { getAppBaseUrl, renderCriminiEmail, sendTransactionalEmail } from '#lib/server/email.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
+import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
 import {
   resolveBusinessCapabilities,
   type BusinessCapability,
@@ -1057,6 +1058,7 @@ export async function cleanupOperationalEvents(
         AND expires_at IS NOT NULL
         AND expires_at < ?
         AND delivery_status IN ('delivered', 'failed', 'skipped')
+        AND ${workspaceExpiryAllowed('operational_events.business_id')}
       ORDER BY expires_at ASC
       LIMIT ?
       `
@@ -1066,6 +1068,7 @@ export async function cleanupOperationalEvents(
 
   const ids = (expired.results ?? []).map((row) => row.id);
   if (ids.length === 0) return 0;
-  await db.batch(ids.map((id) => db.prepare(`DELETE FROM operational_events WHERE id = ? AND business_id = ?`).bind(id, businessId)));
-  return ids.length;
+  const deleted = await db.batch(ids.map((id) => db.prepare(`DELETE FROM operational_events WHERE id = ? AND business_id = ?
+    AND ${workspaceExpiryAllowed('operational_events.business_id')} RETURNING id`).bind(id, businessId)));
+  return deleted.reduce((total, row) => total + row.results.length, 0);
 }

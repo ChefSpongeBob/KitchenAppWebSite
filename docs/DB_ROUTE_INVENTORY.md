@@ -1,6 +1,6 @@
 # Crimini DB And Route Inventory
 
-Updated: 2026-11-28 (schema reference through 0119; encrypted HR correction history)
+Updated: 2026-11-28 (schema reference through 0120; verified account lifecycle and ownership)
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
 
@@ -25,13 +25,23 @@ This file is the working map for DB table names, column names, and the code path
 - `test:schema-namespaces` executes rollback, preservation, cross-tenant/same-tenant uniqueness, every tenant table's unique-index review, and actual schema-readiness checks. Globally unique invite codes, factory device/node serials, and global shift-reference keys remain intentional; tenant names and content are not shared.
 - `scripts/fixtures/current-schema.sql` is schema-only through 0110; the isolated test helper applies subsequent migrations through 0119. It contains no exported account/business/HR rows. Isolated test results alone do not prove live migration status; deployment and live readiness evidence stay in the local `PROJECT_HANDOFF.md`.
 
+## Verified Account Lifecycle (Migration 0120)
+
+- `idx_sessions_device_id` indexes the device-to-session foreign-key lookup so account/device cleanup does not scan unrelated restaurants' sessions.
+
+- `users.deleted_at` and the retired-identity trigger prevent credential/identity restoration after approved account erasure; the opaque reference remains for retained employer/business/audit FKs.
+- `account_deletion_requests` separates original supplied/signed-in context, purpose-bound single-use email/password verification, Staff review, actual fulfillment receipt and provider acceptance. `closed` is not `fulfilled`.
+- `privacy_record_holds` is platform-owned with explicit user OR workspace scope; it is not tenant-backfilled. Holds require fresh platform-owner OTP, target/revision guards and an audit receipt. Active workspace holds pause automatic restaurant history/report expiration; release resumes existing periods. No expiry period is inferred. Live temperature rotation stays bounded after successful CSV archiving; temporary authentication/replay records still expire normally.
+- `business_ownership_transfers` is tenant-scoped. Current-owner password confirmation plus accepting-member email-link/password proof bind both live memberships and credentials. Transfer changes only those two roles in that restaurant; store purchase/customer evidence is unchanged.
+- `/account-deletion` and `/ownership-transfer` are isolated account-rights surfaces, usable without paid operational access. Their actions use fresh DB/session/target authority, not supplied workspace names or cached tenant roles. No operational billing bypass, restaurant purge, HR-file deletion or automatic retention rule is added.
+
 ## Summary
 
-- Tables inventoried: 120, including D1 migration bookkeeping and 0119 correction history
-- Tables with `business_id`: 101
+- Tables inventoried: 122, including D1 bookkeeping and migration 0120
+- Tables with `business_id`: 103
 - Tables with approved alternate tenant columns: 2
-- Approved global/system/root classifications: 22 (includes optional-context tables also counted under `business_id`; these are not disjoint totals)
-- Tables with `user_id`: 46
+- Approved global/system/root classifications: 23 (includes optional-context tables also counted under `business_id`; these are not disjoint totals)
+- Tables with `user_id`: 47
 
 **Applied extension, 2026-11-08:** Migration `0116_checklist_completed_runs.sql` is applied locally/remotely. Both restored pre-migration backups had 117 tables and passed value-preservation, rollback and foreign-key rehearsal. Post-migration governance classifies 119 tables and production readiness reports no missing tables/indexes/columns or tenant issues. New completion fields and the two tenant-scoped snapshot tables are catalogued below. Index `idx_schedule_availability_requests_business_updated` supports the existing requests report's tenant/time predicate. Temperature history keeps using `temps`; private archives use `temperature-reports/v1/YYYY-MM-DD/{encoded-business-id}.csv` in `DOC_MEDIA`, with no temperature aggregate table. Task status remains only in `PROJECT_HANDOFF.md`.
 
@@ -157,7 +167,7 @@ Known nonstandard tenant columns:
 
 Validated by `npm.cmd run test:db-governance`.
 
-- `tenant_data`: 88 tables with direct `business_id`, all listed in `src/lib/server/tenant.ts`.
+- `tenant_data`: 97 tables with direct `business_id`, all listed in `src/lib/server/tenant.ts`.
 - `alternate_tenant_column`: `account_deletion_requests.requester_business_id`, `iot_device_inventory.claimed_business_id`.
 - `approved_global_system`: `app_feature_flags`, `businesses`, `communication_consent_events`, `d1_migrations`, `devices`, `iot_ingest_guard`, `password_resets`, `security_rate_limits`, `sessions`, `store_products`, `store_webhook_events`, `trial_denials`, `user_invites`, `user_preferences`, `users`.
 
@@ -333,11 +343,23 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `updated_at` INTEGER (NOT NULL)
   - `reviewed_at` INTEGER
   - `reviewed_by` TEXT
-  - `review_revision` INTEGER (NOT NULL, DEFAULT 1; positive; migration 0118)
+  - `review_revision` INTEGER (NOT NULL, DEFAULT 1)
+  - `verification_token_hash` TEXT
+  - `requested_business_id` TEXT
+  - `verification_expires_at` INTEGER
+  - `verification_sent_at` INTEGER
+  - `verified_user_id` TEXT
+  - `verified_business_id` TEXT
+  - `verified_account_proof` TEXT
+  - `identity_verified_at` INTEGER
+  - `fulfilled_at` INTEGER
+  - `fulfilled_by` TEXT
+  - `fulfillment_receipt` TEXT
+  - `notice_status` TEXT (NOT NULL, DEFAULT 'not_sent')
 
 **Code Usage**
   - `/account-deletion` `src/routes/account-deletion/+page.server.ts` [insert]
-  - `/staff/deletion-requests` `src/lib/server/deletionRequests.ts` [platform-owner-only bounded list, audited detail read, atomic status review; no deletion]
+  - `/staff/deletion-requests` `src/lib/server/deletionRequests.ts` [platform-owner-only bounded review, request verification state, scoped holds and guarded account fulfillment; no restaurant purge]
   - `migrations/0118_staff_deletion_review.sql` [review revision; status/created/id and created/id pagination indexes; no customer-data purge]
   - `/api/internal/schema-readiness` `src/routes/api/internal/schema-readiness/+server.ts` [reference]
   - `scripts/auth-abuse-check.mjs` [reference]
@@ -2522,6 +2544,7 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `created_at` INTEGER (NOT NULL)
   - `updated_at` INTEGER (NOT NULL)
   - `role` TEXT (DEFAULT 'user')
+  - `deleted_at` INTEGER
 
 **Code Usage**
   - `/+layout.svelte` `src/routes/+layout.svelte` [reference]
@@ -2884,3 +2907,46 @@ Migration: `0116_checklist_completed_runs.sql` (applied locally/remotely). Tenan
 - `completed_at` INTEGER
 
 The composite primary key is `(run_id, business_id, item_id)`. The `(run_id, business_id)` foreign key references `checklist_completed_runs(id, business_id)` with cascade deletion; `business_id` also references `businesses(id)`.
+
+### business_ownership_transfers
+
+**Columns**
+  - `id` TEXT (PK)
+  - `business_id` TEXT (NOT NULL)
+  - `from_user_id` TEXT (NOT NULL)
+  - `to_user_id` TEXT (NOT NULL)
+  - `token_hash` TEXT
+  - `authority_proof` TEXT (NOT NULL)
+  - `status` TEXT (NOT NULL, DEFAULT 'pending')
+  - `created_at` INTEGER (NOT NULL)
+  - `expires_at` INTEGER (NOT NULL)
+  - `accepted_at` INTEGER
+  - `sent_at` INTEGER
+  - `revision` INTEGER (NOT NULL, DEFAULT 1)
+
+**Code Usage**
+  - `src/lib/server/ownershipTransfers.ts` [audited transactional authority, revision and target guards]
+  - `/ownership-transfer` [restricted lifecycle controls]
+  - `migrations/0120_verified_account_lifecycle.sql` [schema and indexes]
+
+### privacy_record_holds
+
+**Columns**
+  - `id` TEXT (PK)
+  - `scope` TEXT (NOT NULL)
+  - `user_id` TEXT
+  - `business_id` TEXT
+  - `reason_code` TEXT (NOT NULL)
+  - `created_at` INTEGER (NOT NULL)
+  - `created_by` TEXT (NOT NULL)
+  - `released_at` INTEGER
+  - `released_by` TEXT
+  - `revision` INTEGER (NOT NULL, DEFAULT 1)
+
+**Code Usage**
+  - `src/lib/server/accountLifecycle.ts` [audited transactional authority, revision and target guards]
+  - `src/lib/server/recordHolds.ts` [indexed workspace-expiration predicates and private archive hold lookup]
+  - `src/lib/server/announcements.ts`, `checklistHistory.ts`, `operationalEvents.ts`, `platformDiagnostics.ts` [commit-time automatic expiration exclusions]
+  - `src/lib/server/temperatureArchive.ts`, `workers/operational-email-dispatcher/index.js` [hold-aware CSV expiration, fail-closed lookup]
+  - `/staff/deletion-requests` [restricted lifecycle controls]
+  - `migrations/0120_verified_account_lifecycle.sql` [schema and indexes]
