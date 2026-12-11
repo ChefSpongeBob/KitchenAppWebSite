@@ -1,5 +1,6 @@
 ﻿<script lang="ts">
 	import Layout from '#lib/components/ui/Layout.svelte';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import { PLAN_PRICES, SENSOR_PRICING } from '#lib/billing/pricing.ts';
 
 	const plans = [
@@ -11,7 +12,7 @@
 			items: [
 				'Up to 20 employees',
 				'Core scheduling, todo, and lists',
-				'Temperature monitoring available separately'
+				isAppFeatureReleased('temps') ? 'Temperature monitoring available separately' : 'Temperature monitoring: Coming soon'
 			]
 		},
 		{
@@ -23,7 +24,7 @@
 			items: [
 				'Up to 75 users',
 				'Advanced admin and editor controls',
-				'Temperature monitoring available separately'
+				isAppFeatureReleased('temps') ? 'Temperature monitoring available separately' : 'Temperature monitoring: Coming soon'
 			]
 		},
 		{
@@ -34,7 +35,7 @@
 			items: [
 				'Up to 250 employees',
 				'Full platform + multi-team scale',
-				'Temperature monitoring available separately'
+				isAppFeatureReleased('temps') ? 'Temperature monitoring available separately' : 'Temperature monitoring: Coming soon'
 			]
 		}
 	];
@@ -60,9 +61,9 @@
 		},
 		{
 			label: 'Temperature Sensors',
-			starter: 'Add-on',
-			growth: 'Add-on',
-			enterprise: 'Add-on'
+			starter: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon',
+			growth: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon',
+			enterprise: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon'
 		}
 	];
 
@@ -71,7 +72,7 @@
 		'Prep lists, checklists, inventory, and orders',
 		'Recipes, document library, and SOP pages',
 		'Todo assignments, whiteboard, and announcements',
-		'Monitoring dashboards with the sensor add-on'
+		...(isAppFeatureReleased('temps') ? ['Monitoring dashboards with the sensor add-on'] : [])
 	];
 
 	const launchNotes = [
@@ -86,7 +87,7 @@
 		<p class="eyebrow">Pricing</p>
 		<h1>Straightforward pricing for active kitchen teams.</h1>
 		<p>
-			Choose a monthly plan by team size. Add temperature monitoring when the operation needs it.
+			Choose a monthly plan by team size. Temperature monitoring {isAppFeatureReleased('temps') ? 'is available separately' : 'is coming soon'}.
 		</p>
 		<div class="head-actions">
 			<a href="/register#onboarding-slideshow" class="btn btn-primary">Get Started</a>
@@ -136,11 +137,15 @@
 	<section class="sensor-plan" data-reveal>
 		<div>
 			<p class="eyebrow">Temperature Monitoring</p>
-			<h2>${SENSOR_PRICING.baseMonthly}/month</h2>
+			<h2>{isAppFeatureReleased('temps') ? `$${SENSOR_PRICING.baseMonthly}/month` : 'Coming Soon'}</h2>
 		</div>
 		<p>
-			Includes up to {SENSOR_PRICING.includedSensors} sensors. Each additional sensor is ${SENSOR_PRICING.additionalSensorMonthly}/month.
-			Supported quantities depend on the approved equipment and service configuration. Sensor hardware is separate.
+			{#if isAppFeatureReleased('temps')}
+				Includes up to {SENSOR_PRICING.includedSensors} sensors. Each additional sensor is ${SENSOR_PRICING.additionalSensorMonthly}/month.
+				Supported quantities depend on the approved equipment and service configuration. Sensor hardware is separate.
+			{:else}
+				Temperature monitoring is coming soon, pending regulatory approval.
+			{/if}
 		</p>
 	</section>
 

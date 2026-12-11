@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
   import { applyAction, enhance } from '$app/forms';
   import { invalidateAll } from '$app/navigation';
   import type { SubmitFunction } from '$app/forms';
@@ -279,11 +280,11 @@
             <span>{data.billing.autoRenewing === false ? 'Ends' : 'Renews'}</span>
             <strong>{formatDate(data.billing.currentPeriodEnd)}</strong>
           </div>
-          <div>
+          {#if isAppFeatureReleased('temps')}<div>
             <span>Temperature Monitoring</span>
             <strong>{data.billing.temperatureMonitoring ? 'Included' : 'Not included'}</strong>
             {#if data.billing.registeredSensors > 0}<small>{data.billing.registeredSensors} registered</small>{/if}
-          </div>
+          </div>{/if}
         </div>
       </section>
     {/if}

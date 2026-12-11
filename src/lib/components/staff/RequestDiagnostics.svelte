@@ -1,6 +1,7 @@
 <script lang="ts">
   import { page as pageState } from '$app/state';
   import { toStore } from 'svelte/store';
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
   const page = toStore(() => ({ ...pageState }));
   import type { loadRequestDiagnostics } from '#lib/server/platformStaffDashboard.ts';
   export let data: Awaited<ReturnType<typeof loadRequestDiagnostics>>;
@@ -8,7 +9,7 @@
   const date = (value: number) => new Date(value * 1000).toLocaleString();
   const areas = [['application', 'Application'], ['lists', 'Lists'], ['recipes', 'Recipes'], ['documents', 'Documents & Menus'],
     ['scheduling', 'Scheduling'], ['temperature', 'Temperature'], ['accounts', 'Accounts'], ['people', 'People & HR'],
-    ['billing', 'Billing'], ['announcements', 'Announcements']];
+    ['billing', 'Billing'], ['announcements', 'Announcements']].filter(([value]) => value !== 'temperature' || isAppFeatureReleased('temps'));
   function nextUrl() {
     const params = new URLSearchParams($page.url.searchParams.toString());
     if (data.next) params.set('after', data.next); else params.delete('after');

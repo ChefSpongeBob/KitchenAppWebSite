@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import Layout from '#lib/components/ui/Layout.svelte';
 	import PageHeader from '#lib/components/ui/PageHeader.svelte';
 	import ManagerSectionNav from '#lib/components/ui/ManagerSectionNav.svelte';
@@ -443,7 +444,7 @@
 							<label class="wide"><span>Description</span><input name="description" maxlength="240" /></label>
 						</div>
 						<div class="permission-grid">
-							{#each businessCapabilityOptions as capability}
+							{#each businessCapabilityOptions.filter((capability) => capability.value !== 'manage_devices' || isAppFeatureReleased('temps')) as capability}
 								<label class="permission-option"><input type="checkbox" name="capabilities" value={capability.value}
 									checked={defaultPositionCapabilities(newPositionAccountType).includes(capability.value)}
 									disabled={!data.editableCapabilities.includes(capability.value)} /><span>{capability.label}</span></label>
@@ -455,7 +456,7 @@
 				<div class="position-list">
 					{#each data.positions as position}
 						<details class="position-editor" class:archived={position.is_active !== 1}>
-							<summary><span><strong>{position.name}</strong><small>{accountTypeLabel(position.account_type)} | {position.effective_capabilities.length} permissions</small></span><em>{position.is_active === 1 ? 'Active' : 'Archived'}</em></summary>
+							<summary><span><strong>{position.name}</strong><small>{accountTypeLabel(position.account_type)} | {position.effective_capabilities.filter((capability) => capability !== 'manage_devices' || isAppFeatureReleased('temps')).length} permissions</small></span><em>{position.is_active === 1 ? 'Active' : 'Archived'}</em></summary>
 							<form method="POST" action="?/update_position" use:enhance={withFeedback}>
 								<input type="hidden" name="position_id" value={position.id} />
 								<div class="position-fields">
@@ -468,7 +469,7 @@
 									<label class="wide"><span>Description</span><input name="description" value={position.description} maxlength="240" disabled={!canEditPosition(position)} /></label>
 								</div>
 								<div class="permission-grid">
-									{#each businessCapabilityOptions as capability}
+									{#each businessCapabilityOptions.filter((capability) => capability.value !== 'manage_devices' || isAppFeatureReleased('temps')) as capability}
 										<label class="permission-option"><input type="checkbox" name="capabilities" value={capability.value}
 											checked={position.effective_capabilities.includes(capability.value)}
 											disabled={!canEditPosition(position) || !data.editableCapabilities.includes(capability.value)} /><span>{capability.label}</span></label>

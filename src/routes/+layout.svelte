@@ -713,7 +713,7 @@
         {#if isMarketingRoute}
           Restaurant workforce scheduling, prep execution, and live kitchen communication in one operational platform.
         {:else}
-          Kitchen operations hub for schedules, tasks, lists, docs, recipes, and live temperature monitoring.
+          Kitchen operations hub for schedules, tasks, lists, docs, and recipes.
         {/if}
       </p>
       <nav class="footer-links" aria-label="Footer links">

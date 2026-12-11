@@ -138,6 +138,7 @@ console.log('PASS desktop setup requires management access and a fresh check-in 
 
 let authenticated = true;
 let monitoringEnabled = true;
+let released = true;
 const api = loadSource('src/routes/api/temps/+server.ts', {
   '@sveltejs/kit': { json: (value, options) => Response.json(value, options) },
   'cloudflare:workers': { waitUntil() { throw Error('No request context in this isolated test.'); } },
@@ -146,6 +147,7 @@ const api = loadSource('src/routes/api/temps/+server.ts', {
   '#lib/server/iotIngest.ts': { authenticateIoTDevice: async () => authenticated ? { id: 'gateway-a', businessId: 'business-a' } : null },
   '#lib/server/tenant.ts': { ensureTenantSchema: async () => {} },
   '#lib/server/appFeatures.ts': { loadAppFeatureModes: async () => ({ temps: monitoringEnabled ? 'all' : 'off' }) },
+  '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => released },
   '#lib/server/temperatureSensors.ts': { normalizeDeviceSerial: value => value.toLowerCase() },
   '#lib/server/temperatureDeviceProvisioning.ts': {},
   '#lib/server/trial.ts': { getBusinessTrialAccess: async () => ({ allowApp: true }) },
@@ -159,6 +161,9 @@ async function gatewayRequest(body) {
     request: new Request('https://criminiops.com/api/temps', { method: 'POST', body: JSON.stringify(body) })
   });
 }
+released = false;
+assert.equal((await gatewayRequest({ gateway_status: true })).status, 403);
+released = true;
 let response = await gatewayRequest({ gateway_status: true });
 assert.equal(response.status, 200);
 assert.equal(response.headers.get('cache-control'), 'no-store');

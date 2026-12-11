@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
   import StaffActivityChart from '#lib/components/staff/StaffActivityChart.svelte';
   import type { PageData } from './$types';
   export let data: PageData;
   $: overview = data.overview;
-  $: attentionGroups = overview.groups.filter(item => item.kind === 'server_error').slice(0, 4);
+  $: attentionGroups = overview.groups.filter(item => item.kind === 'server_error' && (isAppFeatureReleased('temps') || item.area !== 'temperature')).slice(0, 4);
   $: supportTotal = overview.support ? overview.support.open + overview.support.waiting : 0;
   $: gatewayStates = [
     { label: 'Online', count: overview.gateways.online, tone: 'online' },
@@ -14,7 +15,7 @@
   $: workspaces = [
     { label: 'Businesses', href: '/staff/businesses', icon: 'domain' },
     ...(overview.canViewApplication ? [{ label: 'Support', href: '/staff/support', icon: 'support_agent' }] : []),
-    { label: 'Equipment', href: '/staff/equipment', icon: 'router' },
+    ...(isAppFeatureReleased('temps') ? [{ label: 'Equipment', href: '/staff/equipment', icon: 'router' }] : []),
     { label: 'System Health', href: '/staff/health', icon: 'monitor_heart' },
     ...(data.staff?.role === 'owner' ? [
       { label: 'Staff', href: '/staff/team', icon: 'manage_accounts' },
@@ -42,9 +43,9 @@
 
   <dl class="board-snapshot">
     <div><dt><span class="material-icons" aria-hidden="true">domain</span>Active Businesses</dt><dd><a href="/staff/businesses">{overview.activeBusinesses}</a></dd><small>Across Crimini</small></div>
-    <div><dt><span class="material-icons" aria-hidden="true">radar</span>Affected Businesses</dt><dd>{overview.affectedBusinesses}</dd><small>Recorded issues / equipment</small></div>
+    <div><dt><span class="material-icons" aria-hidden="true">radar</span>Affected Businesses</dt><dd>{overview.affectedBusinesses}</dd><small>Recorded issues{isAppFeatureReleased('temps') ? ' / equipment' : ''}</small></div>
     {#if overview.support}<div><dt><span class="material-icons" aria-hidden="true">forum</span>Active Support</dt><dd><a href="/staff/support">{supportTotal}</a></dd><small>{overview.support.urgent} urgent</small></div>{/if}
-    <div><dt><span class="material-icons" aria-hidden="true">sensors</span>Gateway Attention</dt><dd class:has-issue={overview.gateways.attention > 0}><a href={healthUrl('equipment')}>{overview.gateways.attention}</a></dd><small>{overview.gateways.total} registered</small></div>
+    {#if isAppFeatureReleased('temps')}<div><dt><span class="material-icons" aria-hidden="true">sensors</span>Gateway Attention</dt><dd class:has-issue={overview.gateways.attention > 0}><a href={healthUrl('equipment')}>{overview.gateways.attention}</a></dd><small>{overview.gateways.total} registered</small></div>{/if}
   </dl>
 
   <div class="board-main" class:equipment-only={!overview.canViewApplication}>
@@ -66,23 +67,23 @@
         {#each attentionGroups as item}
           <a class="attention-item" href={healthUrl('application', { area: item.area, kind: item.kind })}><span class="signal-icon material-icons" aria-hidden="true">error_outline</span><span><strong>{item.areaLabel}</strong><small>Recorded failures</small></span><span class="attention-count">{item.businesses}<small>tenants</small></span></a>
         {/each}
-        {#if overview.gateways.attention}<a class="attention-item" href={healthUrl('equipment')}><span class="signal-icon material-icons" aria-hidden="true">wifi_off</span><span><strong>Gateway Contact</strong><small>{overview.gateways.attention} gateways</small></span><span class="attention-count">{overview.gateways.businesses}<small>tenants</small></span></a>{/if}
+        {#if isAppFeatureReleased('temps') && overview.gateways.attention}<a class="attention-item" href={healthUrl('equipment')}><span class="signal-icon material-icons" aria-hidden="true">wifi_off</span><span><strong>Gateway Contact</strong><small>{overview.gateways.attention} gateways</small></span><span class="attention-count">{overview.gateways.businesses}<small>tenants</small></span></a>{/if}
         {#if overview.delivery?.failed}<a class="attention-item" href={healthUrl('delivery')}><span class="signal-icon material-icons" aria-hidden="true">notification_important</span><span><strong>Notification Failures</strong><small>{overview.delivery.failed} queued events</small></span><span class="attention-count">{overview.delivery.businesses}<small>tenants</small></span></a>{/if}
-        {#if !attentionGroups.length && !overview.gateways.attention && !overview.delivery?.failed}<div class="module-empty"><span class="material-icons" aria-hidden="true">done_all</span><strong>No matching issues recorded</strong></div>{/if}
+        {#if !attentionGroups.length && (!isAppFeatureReleased('temps') || !overview.gateways.attention) && !overview.delivery?.failed}<div class="module-empty"><span class="material-icons" aria-hidden="true">done_all</span><strong>No matching issues recorded</strong></div>{/if}
       </div>
       {#if overview.metrics}<a class="access-summary" href={healthUrl('application', { kind: 'access_denied' })}><span class="material-icons" aria-hidden="true">shield</span><span>Recorded access denials</span><strong>{overview.metrics.denials}</strong></a>{/if}
     </aside>
   </div>
 
   <div class="board-secondary" class:equipment-only={!overview.support}>
-    <section class="board-module equipment-module" aria-labelledby="staff-equipment-title">
+    {#if isAppFeatureReleased('temps')}<section class="board-module equipment-module" aria-labelledby="staff-equipment-title">
       <header class="module-heading"><div><span class="board-kicker">Equipment</span><h2 id="staff-equipment-title">Gateway Connections</h2></div><a href={healthUrl('equipment')}>View Equipment<span class="material-icons" aria-hidden="true">north_east</span></a></header>
       <div class="equipment-summary"><strong>{overview.gateways.online}<span> / {overview.gateways.total}</span></strong><span><i class="online-dot"></i>Online now</span></div>
       {#if overview.gateways.total}
         <div class="connection-bar" aria-hidden="true">{#each gatewayStates as state}{#if state.count}<span class={state.tone} style:width={`${state.count / overview.gateways.total * 100}%`}></span>{/if}{/each}</div>
         <div class="connection-legend">{#each gatewayStates as state}{#if state.count || state.tone === 'online' || state.tone === 'offline'}<span><i class={state.tone}></i>{state.label}<strong>{state.count}</strong></span>{/if}{/each}</div>
       {:else}<p class="module-note">No registered gateways.</p>{/if}
-    </section>
+    </section>{/if}
     {#if overview.support}
       <section class="board-module support-module" aria-labelledby="staff-support-title">
         <header class="module-heading"><div><span class="board-kicker">Customer Support</span><h2 id="staff-support-title">Workload</h2></div><a href="/staff/support">Open Queue<span class="material-icons" aria-hidden="true">north_east</span></a></header>

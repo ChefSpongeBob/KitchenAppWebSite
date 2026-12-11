@@ -23,6 +23,7 @@ function fixture() {
   const env = { DB: t.db, APP_BASE_URL: 'https://criminiops.com' };
   const load = loadServerModules({ '#lib/server/observability.ts': quiet,
     '#lib/server/operationalEvents.ts': { async recordOperationalEventBestEffort() {} } });
+  load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = false;
   const locals = { DB: t.db, env, userId: 'owner-a', businessId: 'a', userRole: 'admin', businessRole: 'owner', businessPermissionTemplate: 'owner' };
   const entitlement = (changes = {}) => insert('business_store_entitlements', { id: 'entitlement-a', business_id: 'a', owner_user_id: 'owner-a',
     store: 'google_play', product_id: 'fixture.plan', entitlement_key: 'plan.fixture', plan_tier: 'growth',
@@ -89,6 +90,20 @@ await check('unconfigured store submission cannot buy access, change the chosen 
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM business_store_entitlements WHERE business_id='a'").get().n,0);
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM store_purchase_events').get().n,0);
 });
+await check('pending sensors are absent from sale choices while plans and existing receipt verification remain available', async t => {
+  t.insert('store_products', { id: 'fixture-sensor', store: 'google_play', product_id: 'fixture.sensor', display_name: 'Sensor add-on',
+    entitlement_key: 'addon_temp_monitoring', plan_tier: null, addon_temp_monitoring: 1,
+    billing_period: 'monthly', price_cents: 1700, currency: 'USD', created_at: now, updated_at: now });
+  const billing = t.load('src/lib/server/storeBilling.ts');
+  const features = t.load('src/lib/features/appFeatures.ts');
+  assert.deepEqual((await billing.readStoreProducts(t.db, 'google_play')).map(product => product.product_id), ['fixture.plan']);
+  assert.equal((await billing.readStoreProduct(t.db, 'google_play', 'fixture.sensor')).product_id, 'fixture.sensor');
+  const response = await t.load('src/routes/api/billing/products/+server.ts').GET({ locals: t.locals,
+    url: new URL('https://criminiops.com/api/billing/products?store=google_play'), request: new Request('https://criminiops.com/api/billing/products?store=google_play') });
+  assert.deepEqual((await response.json()).products.map(product => product.productId), ['fixture.plan']);
+  features.TEMPERATURE_MONITORING_RELEASED = true;
+  assert.deepEqual((await billing.readStoreProducts(t.db, 'google_play')).map(product => product.product_id).sort(), ['fixture.plan', 'fixture.sensor']);
+});
 await check('pending submission preserves the approved pilot grant even without store credentials', async t => {
   assert.equal((await t.submit({store:'google_play',productId:'fixture.plan',purchaseToken:'isolated-unverified-token'})).status,202);
   assert.equal((await t.access()).allowApp,true);
@@ -98,7 +113,29 @@ await check('production conversion form queues preferences, never turns a posted
   await assert.rejects(t.load('src/routes/billing/+page.server.ts').actions.convert({locals:t.locals,
     request:formRequest({plan_tier:'large',status:'active',paid:'1',addon_temp_monitoring:'1'},'/billing?/convert')}),{location:'/billing?store=queued'});
   assert.equal((await t.access()).allowApp,false);
-  assert.equal(t.sqlite.prepare("SELECT status FROM store_billing_placeholders WHERE business_id='a'").get().status,'queued');
+  const saved = t.sqlite.prepare("SELECT status, addon_temp_monitoring FROM store_billing_placeholders WHERE business_id='a'").get();
+  assert.equal(saved.status,'queued');
+  assert.equal(saved.addon_temp_monitoring,0, 'A hidden sensor add-on cannot be enabled with a forged field');
+});
+await check('paused billing preserves existing sensor selections and receipts until the feature is released', async t => {
+  t.sqlite.exec("UPDATE businesses SET addon_temp_monitoring=1 WHERE id='a'");
+  t.entitlement({ addon_temp_monitoring: 1 });
+  const originalEntitlement = t.sqlite.prepare("SELECT * FROM business_store_entitlements WHERE id='entitlement-a'").get();
+  const billing = t.load('src/routes/billing/+page.server.ts');
+  const convert = value => billing.actions.convert({ locals:t.locals,
+    request:formRequest({plan_tier:'large', addon_temp_monitoring:value},'/billing?/convert') });
+  await assert.rejects(convert('0'), {location:'/billing?store=queued'});
+  assert.equal(t.sqlite.prepare("SELECT addon_temp_monitoring FROM store_billing_placeholders WHERE business_id='a'").get().addon_temp_monitoring,1);
+  t.sqlite.exec("UPDATE businesses SET addon_temp_monitoring=0 WHERE id='a'");
+  await assert.rejects(convert('0'), {location:'/billing?store=queued'});
+  assert.equal(t.sqlite.prepare("SELECT addon_temp_monitoring FROM store_billing_placeholders WHERE business_id='a'").get().addon_temp_monitoring,1);
+  t.sqlite.exec("UPDATE store_billing_placeholders SET addon_temp_monitoring=0 WHERE business_id='a'");
+  await assert.rejects(convert('1'), {location:'/billing?store=queued'});
+  assert.equal(t.sqlite.prepare("SELECT addon_temp_monitoring FROM store_billing_placeholders WHERE business_id='a'").get().addon_temp_monitoring,0);
+  assert.deepEqual(t.sqlite.prepare("SELECT * FROM business_store_entitlements WHERE id='entitlement-a'").get(), originalEntitlement);
+  t.load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = true;
+  await assert.rejects(convert('1'), {location:'/billing?store=queued'});
+  assert.equal(t.sqlite.prepare("SELECT addon_temp_monitoring FROM store_billing_placeholders WHERE business_id='a'").get().addon_temp_monitoring,1);
 });
 await check('invited employees inherit restaurant access but cannot purchase, read billing details or convert it', async t => {
   const staff = {...t.locals,userId:'employee',userRole:'user',businessRole:'staff',businessPermissionTemplate:'staff'};
@@ -149,6 +186,7 @@ await check('actual request hook blocks unpaid pages/actions/files/APIs; paid em
   }
   assert.equal((await probe('/workspace')).resolved,true);assert.equal((await probe('/privacy')).resolved,true);
   t.sqlite.exec("UPDATE businesses SET addon_temp_monitoring=1 WHERE id='a'");
+  t.load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = true;
   const device = await t.load('src/lib/server/iotIngest.ts').provisionIoTDevice(t.db,
     {businessId:'a',deviceType:'sensor_gateway',externalDeviceId:'isolated-billing-gateway',displayName:'Fixture'});
   const upload = await t.load('src/routes/api/temps/+server.ts').POST({locals:t.locals,url:new URL('https://criminiops.com/api/temps'),

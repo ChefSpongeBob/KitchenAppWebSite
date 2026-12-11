@@ -1,5 +1,6 @@
 import { dev } from '$app/env';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 
 type D1 = App.RuntimeEnv['DB'];
 
@@ -208,7 +209,10 @@ export async function readStoreProducts(db: D1, store?: BillingStore | null) {
 	const rows = store
 		? await statement.bind(store).all<StoreProduct>()
 		: await statement.all<StoreProduct>();
-	return rows.results ?? [];
+	return (rows.results ?? []).filter((product) =>
+		isAppFeatureReleased('temps') || product.plan_tier !== null ||
+		(product.addon_temp_monitoring !== 1 && product.entitlement_key !== 'addon_temp_monitoring')
+	);
 }
 
 export async function readStoreProduct(db: D1, store: BillingStore, productId: string) {

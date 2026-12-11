@@ -2,6 +2,7 @@ import { fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import {
   appFeatureDefinitions,
+  isAppFeatureReleased,
   isValidAppFeatureMode,
   type AppFeatureKey,
   type AppFeatureMode
@@ -9,13 +10,15 @@ import {
 import { requireAdmin } from '#lib/server/admin.ts';
 import { loadAppFeatureModes, saveAppFeatureModes } from '#lib/server/appFeatures.ts';
 
+const releasedFeatures = appFeatureDefinitions.filter((feature) => isAppFeatureReleased(feature.key));
+
 export const load: PageServerLoad = async ({ locals }) => {
   requireAdmin(locals.userRole);
   const db = locals.DB;
 
   if (!db) {
     return {
-      features: appFeatureDefinitions.map((feature) => ({
+      features: releasedFeatures.map((feature) => ({
         ...feature,
         mode: 'all' as AppFeatureMode
       }))
@@ -24,7 +27,7 @@ export const load: PageServerLoad = async ({ locals }) => {
 
   const featureModes = await loadAppFeatureModes(db, locals.businessId);
   return {
-    features: appFeatureDefinitions.map((feature) => ({
+    features: releasedFeatures.map((feature) => ({
       ...feature,
       mode: featureModes[feature.key]
     }))
@@ -44,7 +47,7 @@ export const actions: Actions = {
 
     const formData = await request.formData();
     const nextModes: Partial<Record<AppFeatureKey, AppFeatureMode>> = {};
-    for (const feature of appFeatureDefinitions) {
+    for (const feature of releasedFeatures) {
       const value = String(formData.get(`feature_${feature.key}`) ?? '').trim();
       if (!isValidAppFeatureMode(value)) {
         return fail(400, { error: `Invalid mode selected for ${feature.label}.` });

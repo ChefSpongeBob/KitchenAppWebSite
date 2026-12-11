@@ -1,5 +1,6 @@
 import { fail, isRedirect, redirect, type Actions } from '@sveltejs/kit';
 import { dev } from '$app/env';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import {
 	cancelBusinessAccess,
 	convertBusinessToPaid,
@@ -83,7 +84,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const storeProducts = await readStoreProducts(locals.DB);
 	const storeEntitlements = await readBusinessEntitlements(locals.DB, locals.businessId);
 	let registeredSensorCount = 0;
-	try {
+	if (isAppFeatureReleased('temps')) try {
 		const sensorCount = await locals.DB
 			.prepare(
 				`SELECT COUNT(*) AS count
@@ -192,7 +193,14 @@ export const actions: Actions = {
 				.trim()
 				.toLowerCase();
 			const planTier = PLAN_TIER_MAP[planRaw] ?? 'starter';
-			const addOnTempMonitoring = String(form.get('addon_temp_monitoring') ?? '') === '1';
+			let addOnTempMonitoring = String(form.get('addon_temp_monitoring') ?? '') === '1';
+			if (!isAppFeatureReleased('temps')) {
+				const previous = (!dev && await readStoreBillingPlaceholder(locals.DB, locals.businessId)) ||
+					await locals.DB.prepare('SELECT addon_temp_monitoring FROM businesses WHERE id = ?')
+						.bind(locals.businessId).first<{ addon_temp_monitoring: number }>();
+				if (!previous) return fail(404, { error: 'Business not found.' });
+				addOnTempMonitoring = previous.addon_temp_monitoring === 1;
+			}
 
 			if (!dev) {
 				logOperationalEvent({

@@ -6,6 +6,8 @@ import {
 
 export type AppFeatureMode = 'all' | 'admin' | 'off';
 
+export const TEMPERATURE_MONITORING_RELEASED = false;
+
 export type AppFeatureKey =
   | 'scheduling'
   | 'todo'
@@ -41,6 +43,10 @@ const creatorEditorFeatureMap: Partial<Record<string, AppFeatureKey>> = {
 
 export type AppFeatureModes = Record<AppFeatureKey, AppFeatureMode>;
 export type AppFeatureAccess = Record<AppFeatureKey, boolean>;
+
+export function isAppFeatureReleased(feature: AppFeatureKey) {
+  return feature !== 'temps' || TEMPERATURE_MONITORING_RELEASED;
+}
 
 export const appFeatureDefinitions: AppFeatureDefinition[] = [
   {
@@ -180,6 +186,7 @@ export function canRoleAccessFeature(
   permissionTemplate?: string | null,
   effectiveCapabilities?: readonly BusinessCapability[] | null
 ) {
+  if (featureKey && !isAppFeatureReleased(featureKey)) return false;
   if (mode === 'off') return false;
   if (mode === 'all') return true;
   if (featureKey === 'vendors') return hasVendorAccess(role, permissionTemplate, effectiveCapabilities);

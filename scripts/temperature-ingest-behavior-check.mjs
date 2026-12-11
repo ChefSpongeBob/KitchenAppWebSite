@@ -15,6 +15,7 @@ async function check(label, work) {
     return result;
   } };
   const load = loadServerModules({ '#lib/server/observability.ts': { logOperationalEvent() {}, logOperationalError() {} } });
+  load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = true;
   const now = Math.floor(Date.now() / 1000);
   function insert(table, row) {
     const keys = Object.keys(row);
@@ -51,6 +52,18 @@ async function check(label, work) {
     console.error('FAIL ' + label + ': ' + error.message);
   } finally { await writes; test.close(); }
 }
+
+await check('pending release rejects gateway readings without changing tenant records', async ({ sqlite, load, post, reading }) => {
+  load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = false;
+  const before = ['iot_devices', 'temperature_sensor_nodes', 'temps', 'temperature_alert_events'].map(table =>
+    sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+  const response = await post(reading());
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const after = ['iot_devices', 'temperature_sensor_nodes', 'temps', 'temperature_alert_events'].map(table =>
+    sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+  assert.deepEqual(after, before);
+});
 
 await check('gateway claim rolls back device creation when inventory update fails', async ({ sqlite, db, insert, provisioning, now }) => {
   insert('iot_device_inventory', { serial: 'fixture-gateway-fail', device_type: 'sensor_gateway', key_hash: 'a'.repeat(64), key_prefix: 'fixture', created_at: now, updated_at: now });

@@ -4,6 +4,7 @@ import { cleanupExpiredTemps } from '#lib/server/retention.ts';
 import { allowIoTIngest, authenticateIoTDevice } from '#lib/server/iotIngest.ts';
 import { ensureTenantSchema } from '#lib/server/tenant.ts';
 import { loadAppFeatureModes } from '#lib/server/appFeatures.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import { normalizeDeviceSerial } from '#lib/server/temperatureSensors.ts';
 import { resolveGatewayNodeReadings } from '#lib/server/temperatureDeviceProvisioning.ts';
 import { getBusinessTrialAccess } from '#lib/server/trial.ts';
@@ -200,6 +201,9 @@ export const GET: RequestHandler = async ({ url, request, locals }) => {
 };
 
 export const POST: RequestHandler = async ({ request, url, locals }) => {
+  if (!isAppFeatureReleased('temps')) {
+    return json({ error: 'Temperature monitoring is unavailable.' }, { status: 403, headers: { 'cache-control': 'no-store' } });
+  }
   const db = locals.env.DB;
   if (!db) {
     return json({ error: 'D1 DB binding is missing' }, { status: 503 });

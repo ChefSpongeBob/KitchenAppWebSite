@@ -194,6 +194,7 @@ sqlite.exec(readFileSync('migrations/0108_staff_health_indexes.sql', 'utf8'));
 sqlite.exec(readFileSync('migrations/0108_staff_health_indexes.sql', 'utf8'));
 const health = load('src/lib/server/platformHealth.ts', {
   '@sveltejs/kit': kit, '#lib/server/platformStaff.ts': staff,
+  '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => true },
   '#lib/temperatureTiming.ts': temperatureTiming
 });
 const healthNow = 2_000_000;
@@ -260,6 +261,7 @@ for (const [table, index, ordering, filter] of [
 }
 const healthPage = load('src/routes/staff/health/+page.server.ts', {
   '@sveltejs/kit': kit, '#lib/server/platformStaffDashboard.ts': {}, '#lib/server/platformStaffOverview.ts': {},
+  '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => true },
   '#lib/server/platformStaff.ts': staff, '#lib/server/platformHealth.ts': health,
   '#lib/server/email.ts': { isEmailConfigured: env => Boolean(env.RESEND_API_KEY && env.RESEND_FROM_EMAIL) }
 });
@@ -275,6 +277,7 @@ console.log('PASS health uses indexed bounded tenant reads, safe status metadata
 
 const redirect = (status, location) => { throw Object.assign(Error('Redirect'), { status, location }); };
 let tenantCalls = 0;
+let staffTemperatureReleased = true;
 const hooks = load('src/hooks.server.ts', {
   '#lib/security/loginChallenge.ts': loadServerModules()('src/lib/security/loginChallenge.ts'),
   'cloudflare:workers': { env: { DB: db }, waitUntil: () => {} },
@@ -282,7 +285,7 @@ const hooks = load('src/hooks.server.ts', {
   '@sveltejs/kit': { redirect, isRedirect: err => Boolean(err.location) },
   '#lib/server/auth.ts': { hashSessionToken: async token => `hashed-${token}` },
   '#lib/server/workspaceIntent.ts': loadServerModules()('src/lib/server/workspaceIntent.ts'),
-  '#lib/features/appFeatures.ts': { resolveFeatureKeyForUrl: () => null },
+  '#lib/features/appFeatures.ts': { resolveFeatureKeyForUrl: () => null, isAppFeatureReleased: () => staffTemperatureReleased },
   '#lib/server/appFeatures.ts': { loadAppFeatureModes: async () => ({}) },
   '#lib/server/tenant.ts': { ensureTenantSchema: async () => {} },
   '#lib/server/business.ts': {
@@ -320,6 +323,13 @@ assert.equal(ownerResponse.status, 200);
 assert.equal(ownerEvent.locals.platformStaff.role, 'owner');
 assert.equal(tenantCalls, 0);
 assert.match(ownerResponse.headers.get('cache-control'), /no-store/);
+staffTemperatureReleased = false;
+for (const method of ['GET', 'POST']) {
+  await assertHookRedirect(hookEvent('/staff/equipment', 'owner-token', {
+    method, headers: { origin: 'https://criminiops.com' }
+  }), '/staff');
+}
+staffTemperatureReleased = true;
 const managerResponse = await hooks.handle({ event: hookEvent('/staff/equipment', 'manager-token'), resolve: async () => { throw Error('Must not reach route'); } });
 assert.equal(managerResponse.status, 403);
 assert.equal(tenantCalls, 0);
@@ -502,8 +512,9 @@ const dashboard = load('src/lib/server/platformStaffDashboard.ts', { '@sveltejs/
   '#lib/temperatureTiming.ts': temperatureTiming });
 sqlite.exec(readFileSync('migrations/0114_staff_operations_support.sql','utf8'));
 const overview = load('src/lib/server/platformStaffOverview.ts', { '@sveltejs/kit': kit,
-  '#lib/server/platformStaffDashboard.ts': dashboard, '#lib/temperatureTiming.ts': temperatureTiming });
-const businessDetail = load('src/routes/staff/businesses/[id]/+page.server.ts', { '@sveltejs/kit': kit, '#lib/server/platformStaff.ts': staff, '#lib/server/platformStaffDashboard.ts': dashboard, '#lib/server/platformSupport.ts': {} });
+  '#lib/server/platformStaffDashboard.ts': dashboard, '#lib/temperatureTiming.ts': temperatureTiming,
+  '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => true } });
+const businessDetail = load('src/routes/staff/businesses/[id]/+page.server.ts', { '@sveltejs/kit': kit, '#lib/server/platformStaff.ts': staff, '#lib/server/platformStaffDashboard.ts': dashboard, '#lib/server/platformSupport.ts': {}, '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => true } });
 const activityPage = load('src/routes/staff/activity/+page.server.ts', { '#lib/server/platformStaff.ts': staff });
 const staffEntry = load('src/routes/staff/+page.server.ts', { '#lib/server/platformStaff.ts':staff, '#lib/server/platformStaffOverview.ts':overview });
 const staffLayout = load('src/routes/staff/+layout.server.ts', { '#lib/server/platformStaff.ts': staff });
@@ -537,7 +548,8 @@ for (const path of staffPaths.filter(path => path !== '/staff/security')) {
 sqlite.prepare('INSERT INTO platform_staff_step_up(session_id,user_id,membership_revision,verified_at,email_verified_at) VALUES(?,?,?,?,?)')
   .run(proof.session_id, proof.user_id, proof.membership_revision, proof.verified_at, proof.email_verified_at);
 console.log('PASS staff authentication excludes console/tenant data until verification and guards every direct route/action; write refresh preserves verified navigation');
-const renderedLayout = component('src/routes/staff/+layout.svelte', { '$app/state': { page: { url: gateEvent.url } } });
+const renderedLayout = component('src/routes/staff/+layout.svelte', { '$app/state': { page: { url: gateEvent.url } },
+  '#lib/features/appFeatures.ts': { isAppFeatureReleased: () => false } });
 const authShell = component('src/lib/components/staff/StaffAuthShell.svelte');
 const renderedSecurity = component('src/routes/staff/security/+page.svelte', { '#lib/components/staff/StaffAuthShell.svelte': authShell });
 for (const pending of [null, { id: 'opaque-test-challenge', email: 'o***@example.invalid' }]) {
@@ -558,6 +570,7 @@ for (const role of ['owner', 'support', 'equipment']) {
   assert.equal(html.includes('href="/staff/team"'), role === 'owner');
   assert.equal(html.includes('href="/staff/support"'), role !== 'equipment');
   assert.equal(html.includes('href="/staff/deletion-requests"'), role === 'owner');
+  assert.equal(html.includes('href="/staff/equipment"'), false);
 }
 console.log('PASS actual Svelte-rendered sign-in and code screens contain no console navigation; verified sidebar/mobile links respect staff roles');
 const tenantCallsBeforeMatrix = tenantCalls;

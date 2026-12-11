@@ -1,6 +1,7 @@
 import { fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { requireAdmin } from '#lib/server/admin.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import { ensureBusinessSchema } from '#lib/server/business.ts';
 import { normalizeFormText } from '#lib/server/inputSanitizer.ts';
 import { hasBusinessCapability } from '#lib/server/permissions.ts';
@@ -155,7 +156,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       entitlements[0] ??
       null;
     let registeredSensors = 0;
-    try {
+    if (isAppFeatureReleased('temps')) try {
       const sensorCount = await db
         .prepare(
           `SELECT COUNT(*) AS count

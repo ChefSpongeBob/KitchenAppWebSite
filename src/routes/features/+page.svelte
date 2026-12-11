@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Layout from '#lib/components/ui/Layout.svelte';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 
 	type CapabilityRow = {
 		module: string;
@@ -88,13 +89,13 @@
 		{
 			title: 'Communication + Monitoring',
 			summary:
-				'Keep managers and staff aligned with live homepage context, announcements, specials, whiteboard ideas, vendors, and optional temperature monitoring.',
+				'Keep managers and staff aligned with homepage context, announcements, specials, whiteboard ideas, and vendors.',
 			items: [
 				'Announcements and specials',
 				'Whiteboard ideas and voting',
 				'Employee spotlight',
 				'Vendor directory for admin users',
-				'Temperature node monitoring and alert history',
+				isAppFeatureReleased('temps') ? 'Temperature node monitoring and alert history' : 'Temperature node monitoring and alert history: Coming soon',
 				'History exports for schedules, prep, inventory, and orders'
 			],
 			image: '/marketing/app/admin-dashboard.png',
@@ -184,9 +185,9 @@
 		},
 		{
 			module: 'Temperature monitoring',
-			starter: 'Add-on',
-			growth: 'Add-on',
-			enterprise: 'Add-on'
+			starter: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon',
+			growth: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon',
+			enterprise: isAppFeatureReleased('temps') ? 'Add-on' : 'Coming soon'
 		}
 	];
 
@@ -197,8 +198,9 @@
 		<p class="eyebrow">Features</p>
 		<h1>Everything needed to launch and run a restaurant workspace.</h1>
 		<p class="head-copy">
-			Crimini connects business setup, employee onboarding, scheduling, daily execution, knowledge, communication, and monitoring in one operating flow.
+			Crimini connects business setup, employee onboarding, scheduling, daily execution, knowledge, and communication in one operating flow.
 		</p>
+		{#if !isAppFeatureReleased('temps')}<p>Temperature monitoring shown in previews is coming soon, pending regulatory approval.</p>{/if}
 		<div class="head-actions">
 			<a href="/register#onboarding-slideshow" class="btn btn-primary">Get Started</a>
 			<a href="/pricing" class="btn">View Pricing</a>

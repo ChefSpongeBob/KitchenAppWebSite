@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { createTestD1 } from './helpers/test-d1.mjs';
 
 const fixture = createTestD1();
@@ -12,6 +13,7 @@ const tools = createRequire(require.resolve('wrangler/package.json'));
 const { Miniflare } = tools('miniflare');
 const { build } = tools('esbuild');
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
+async function buildFixture(released) {
 const { outputFiles } = await build({
   stdin: { contents: `
     import { POST } from './src/routes/api/temps/+server.ts';
@@ -44,20 +46,39 @@ const { outputFiles } = await build({
   plugins: [{ name: 'production-environment', setup(build) {
     build.onResolve({ filter: /^\$app\/env$/ }, () => ({ path: 'environment', namespace: 'fixture' }));
     build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const dev=false; export const building=false; export const browser=false;' }));
+    build.onLoad({ filter: /[\\/]src[\\/]lib[\\/]features[\\/]appFeatures\.ts$/ }, args => {
+      const original = readFileSync(args.path, 'utf8');
+      const releaseSwitch = /export const TEMPERATURE_MONITORING_RELEASED = (?:true|false);/;
+      assert.match(original, releaseSwitch, 'Release-switch fixture must match the actual source');
+      return { contents: original.replace(releaseSwitch, `export const TEMPERATURE_MONITORING_RELEASED = ${released};`),
+        loader: 'ts', resolveDir: dirname(args.path) };
+    });
   } }]
 });
-const runtime = new Miniflare({ host: '127.0.0.1', port: 0, cf: false, telemetry: { enabled: false }, workers: [{
+return outputFiles[0].text;
+}
+function createRuntime(contents, id) {
+return new Miniflare({ host: '127.0.0.1', port: 0, cf: false, telemetry: { enabled: false }, workers: [{
   config: { name: 'temperature-runtime-check', compatibilityDate: config.compatibility_date, compatibilityFlags: config.compatibility_flags,
-    env: { DB: { type: 'd1', id: 'isolated-temperature-runtime' }, DOC_MEDIA: { type: 'r2', name: 'isolated-ingest-archive' } },
-    manifest: { mainModule: 'index.js', modules: { 'index.js': { type: 'esm', contents: outputFiles[0].text } } }
+    env: { DB: { type: 'd1', id }, DOC_MEDIA: { type: 'r2', name: 'isolated-ingest-archive' } },
+    manifest: { mainModule: 'index.js', modules: { 'index.js': { type: 'esm', contents } } }
   },
   dev: { outboundService: { type: 'fetcher', handler: () => { throw Error('Temperature tests must not send network requests'); } } }
 } ] });
+}
+let runtime = createRuntime(await buildFixture(false), 'isolated-temperature-pending');
 const now = Math.floor(Date.now() / 1000);
 const reading = (serial, sequence, nonce = 'abcdef01') => ({ node_serial: serial, packet_sequence: sequence, wake_nonce: nonce, temperature: 37, humidity_pct: 45, ts: now });
 const post = (readings, extra = {}) => runtime.dispatchFetch('https://runtime.example.invalid/api/temps', { method: 'POST',
   headers: { 'content-type': 'application/json', 'x-device-id': 'runtime-gateway', 'x-device-key': 'runtime-fixture-credential', ...extra }, body: JSON.stringify({ readings }) });
 const inspect = async () => (await runtime.dispatchFetch('https://runtime.example.invalid', { headers: { 'x-fixture-inspect': '1' } })).json();
+try {
+  const before = await inspect();
+  assert.equal((await post([reading('runtime-node-1', 1)])).status, 403);
+  assert.deepEqual(await inspect(), before, 'Paused uploads must not change the actual D1 fixture');
+  console.log('PASS actual Workers/D1 rejects paused temperature uploads without changing readings or node state');
+} finally { await runtime.dispose(); }
+runtime = createRuntime(await buildFixture(true), 'isolated-temperature-released');
 try {
   const first = [reading('runtime-node-1', 1), reading('runtime-node-2', 1)];
   const response = await post(first);

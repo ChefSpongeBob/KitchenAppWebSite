@@ -1,5 +1,6 @@
 import { dev } from '$app/env';
 import { loadAppFeatureModes } from '#lib/server/appFeatures.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import { TEMPERATURE_DEFAULT_STALE_MINUTES, TEMPERATURE_ONLINE_WINDOW_SECONDS } from '#lib/temperatureTiming.ts';
 
 export { TEMPERATURE_ONLINE_WINDOW_SECONDS } from '#lib/temperatureTiming.ts';
@@ -631,6 +632,7 @@ export async function processTemperatureStaleAlerts(
   businessId: string,
   now = nowSeconds()
 ) {
+  if (!isAppFeatureReleased('temps')) return { processed: 0 };
   await ensureTemperatureMonitoringSchema(db);
   if ((await loadAppFeatureModes(db, businessId)).temps === 'off') return { processed: 0 };
   const rows = await db

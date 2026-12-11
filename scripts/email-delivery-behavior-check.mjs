@@ -5,6 +5,7 @@ const test = createTestD1();
 const { sqlite, db } = test;
 const now = Math.floor(Date.now() / 1000);
 const load = loadServerModules({ '#lib/server/observability.ts': { logOperationalEvent() {}, logOperationalError() {} } });
+load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = false;
 const email = load('src/lib/server/email.ts');
 const events = load('src/lib/server/operationalEvents.ts');
 const env = { RESEND_API_KEY: 'test-only-provider-key', RESEND_FROM_EMAIL: 'Crimini <test@example.invalid>', APP_BASE_URL: 'https://criminiops.com' };
@@ -53,6 +54,10 @@ try {
   assert.ok(sent.every(row => !row.body.html.includes('<Test update>') && row.idempotencyKey));
   assert.equal((await process('temperature.high')).skipped, 1);
   assert.equal(sent.length, 0);
+  assert.equal(sqlite.prepare(`SELECT a.error_message FROM operational_event_delivery_attempts a
+    JOIN operational_events e ON e.id = a.event_id AND e.business_id = a.business_id
+    WHERE e.event_type = 'temperature.high' AND e.business_id = 'a'`).get()?.error_message,
+    'Feature disabled for this workspace.', 'The release pause must suppress queued temperature alerts');
   assert.equal((await process('schedule.published')).delivered, 1);
   assert.deepEqual(sent.map(row => row.body.to).sort(), ['employee-a@example.invalid','manager-kitchen@example.invalid','manager-service@example.invalid','owner-a@example.invalid']);
   assert.equal(sent.some(row => row.body.to.includes('other-tenant')), false);

@@ -1,10 +1,11 @@
 <script lang="ts">
   import Layout from '#lib/components/ui/Layout.svelte';
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 </script>
 
 <svelte:head>
   <title>About Crimini</title>
-  <meta name="description" content="Crimini brings restaurant scheduling, employee workflows, kitchen execution, documents, reporting, and connected temperature monitoring into one workspace." />
+  <meta name="description" content="Crimini brings restaurant scheduling, employee workflows, kitchen execution, documents, and reporting into one workspace." />
 </svelte:head>
 
 <Layout>
@@ -12,7 +13,7 @@
     <p class="eyebrow">Crimini by NexusNorthSystemsTech, LLC</p>
     <h1>Restaurant operations, kept in one clear system.</h1>
     <p class="lead">
-      Crimini connects scheduling, employee workflows, kitchen execution, documents, reporting, and optional temperature monitoring without separating the team across disconnected tools.
+      Crimini connects scheduling, employee workflows, kitchen execution, documents, and reporting without separating the team across disconnected tools. {isAppFeatureReleased('temps') ? 'Temperature monitoring is available separately.' : 'Temperature monitoring is coming soon.'}
     </p>
   </section>
 
@@ -30,7 +31,7 @@
     <article data-reveal>
       <span>03</span>
       <h2>Made To Grow</h2>
-      <p>Start with the operation in front of you, then add teams, workflows, and connected monitoring as needed.</p>
+      <p>Start with the operation in front of you, then add teams and workflows as needed.</p>
     </article>
   </section>
 

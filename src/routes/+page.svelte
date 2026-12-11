@@ -1,5 +1,6 @@
 ﻿<script lang="ts">
 	import Layout from '#lib/components/ui/Layout.svelte';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import { onMount } from 'svelte';
 
 	type CarouselSlide = {
@@ -68,14 +69,14 @@
 		{
 			tag: 'Daily Operations',
 			title: 'Run prep, checklists, recipes, docs, menus, and live updates in one app.',
-			subtitle: 'Keep service aligned with the homepage, tasks, announcements, specials, and tier-based monitoring.',
+			subtitle: 'Keep service aligned with the homepage, tasks, announcements, and specials.',
 			image: '/marketing/FB_IMG_3952972665318110830.jpg',
 			fit: 'cover',
 			position: 'center 42%'
 		}
 	];
 
-	const keyStats = ['Workspace setup', 'Employee onboarding', 'Scheduling', 'Daily execution', 'Temperature monitoring'];
+	const keyStats = ['Workspace setup', 'Employee onboarding', 'Scheduling', 'Daily execution', isAppFeatureReleased('temps') ? 'Temperature monitoring' : 'Temperature monitoring: Coming soon'];
 
 	const coreCapabilities: CapabilityItem[] = [
 		{
@@ -100,11 +101,11 @@
 		},
 		{
 			title: 'Homepage Command View',
-			detail: 'Give every shift one place for schedules, announcements, specials, tasks, menus, temperatures, and current context.'
+			detail: 'Give every shift one place for schedules, announcements, specials, tasks, menus, and current context.'
 		},
 		{
 			title: 'Monitoring + Vendor Tools',
-			detail: 'Prepare for temperature nodes, vendors, history exports, and operational review.'
+			detail: isAppFeatureReleased('temps') ? 'Temperature nodes, vendors, history exports, and operational review.' : 'Temperature monitoring is coming soon, pending regulatory approval. Vendors and history exports are available in the app.'
 		}
 	];
 
@@ -202,7 +203,7 @@
 		</p>
 		<p class="proof-line">
 			<strong>Execution + Knowledge Workspace</strong>
-			<span>Prep, checklists, inventory, orders, recipes, docs, menus, tasks, announcements, and monitoring.</span>
+			<span>Prep, checklists, inventory, orders, recipes, docs, menus, tasks, and announcements.</span>
 		</p>
 	</section>
 
@@ -263,6 +264,7 @@
 		<header class="section-head">
 			<p class="eyebrow">App Preview</p>
 			<h2>Workspace, scheduling, and daily operation views used by the team.</h2>
+			{#if !isAppFeatureReleased('temps')}<p>Temperature monitoring shown in previews is coming soon.</p>{/if}
 		</header>
 		<div class="preview-grid">
 			{#each overviewScreens as shot}

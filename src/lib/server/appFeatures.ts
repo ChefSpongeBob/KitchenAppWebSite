@@ -2,6 +2,7 @@ import { dev } from '$app/env';
 import {
   appFeatureDefinitions,
   defaultAppFeatureModes,
+  isAppFeatureReleased,
   type AppFeatureKey,
   type AppFeatureMode,
   type AppFeatureModes,
@@ -9,6 +10,14 @@ import {
 } from '#lib/features/appFeatures.ts';
 
 type DB = App.RuntimeEnv['DB'];
+
+function releasedFeatureModes(values: Partial<Record<string, string>>): AppFeatureModes {
+  const modes = normalizeAppFeatureModes(values);
+  for (const feature of appFeatureDefinitions) {
+    if (!isAppFeatureReleased(feature.key)) modes[feature.key] = 'off';
+  }
+  return modes;
+}
 
 let featureSchemaEnsured = false;
 let ensureFeatureSchemaPromise: Promise<void> | null = null;
@@ -97,7 +106,7 @@ export async function loadAppFeatureModes(db: DB, businessId?: string | null): P
       values[row.feature_key] = row.mode;
     }
 
-    return normalizeAppFeatureModes(values);
+    return releasedFeatureModes(values);
   }
 
   const rows = await db
@@ -114,7 +123,7 @@ export async function loadAppFeatureModes(db: DB, businessId?: string | null): P
     values[row.feature_key] = row.mode;
   }
 
-  return normalizeAppFeatureModes(values);
+  return releasedFeatureModes(values);
 }
 
 export async function saveAppFeatureModes(

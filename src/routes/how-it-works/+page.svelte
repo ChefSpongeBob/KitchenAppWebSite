@@ -1,5 +1,6 @@
 ﻿<script lang="ts">
 	import Layout from '#lib/components/ui/Layout.svelte';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 
 	type WorkflowStep = {
 		step: string;
@@ -163,7 +164,7 @@
 		{
 			dayRange: 'Day 4-7',
 			title: 'Daily operation',
-			items: ['Move lists, docs, recipes, and menus into the app', 'Use tasks and updates daily', 'Connect monitoring when hardware is ready']
+			items: ['Move lists, docs, recipes, and menus into the app', 'Use tasks and updates daily', isAppFeatureReleased('temps') ? 'Connect temperature monitoring' : 'Temperature monitoring: Coming soon']
 		}
 	];
 
@@ -186,7 +187,7 @@
 		},
 		{
 			title: 'Monitoring + Reports',
-			detail: 'Temperature readiness, vendors, history, exports, and operational review.'
+			detail: isAppFeatureReleased('temps') ? 'Temperature monitoring, vendors, history, exports, and operational review.' : 'Vendors, history, exports, and operational review. Temperature monitoring is coming soon.'
 		}
 	];
 
@@ -220,7 +221,7 @@
 	const rolloutNotes = [
 		'The owner account creates the business workspace first.',
 		'Employee onboarding is controlled from admin after workspace setup.',
-		'Temperature systems can be connected after the core app is running.',
+		isAppFeatureReleased('temps') ? 'Temperature systems can be connected after the core app is running.' : 'Temperature monitoring is coming soon, pending regulatory approval.',
 		'Store billing and mobile store release remain part of the final production launch path.'
 	];
 
@@ -286,6 +287,7 @@
 		<header class="section-head">
 			<p class="eyebrow">Guided Walkthrough</p>
 			<h2>Preview the path from setup to daily use</h2>
+			{#if !isAppFeatureReleased('temps')}<p>Temperature monitoring shown in previews is coming soon.</p>{/if}
 		</header>
 		<div class="tour-preview-shell">
 			<div class="tour-stage" role="region" aria-label={`Guided preview for ${activeScene.title}`}>

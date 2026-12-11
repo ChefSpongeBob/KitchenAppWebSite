@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { requirePlatformStaff } from '#lib/server/platformStaff.ts';
 import { loadBusinessSecurity, loadGatewayAttention, loadRecentStaffActivity, loadRequestDiagnostics } from '#lib/server/platformStaffDashboard.ts';
 import { listSupportRequests } from '#lib/server/platformSupport.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 
 export const load: PageServerLoad = async ({ locals, params, url }) => {
   const staff = await requirePlatformStaff(locals);
@@ -14,9 +15,9 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const business = await locals.DB.prepare(`
     SELECT id, name, slug, status, plan_tier, contact_email, contact_phone, created_at,
       (SELECT COUNT(*) FROM business_users bu WHERE bu.business_id = b.id AND bu.is_active = 1) AS members,
-      (SELECT COUNT(*) FROM iot_devices d WHERE d.business_id = b.id AND d.device_type = 'sensor_gateway' AND d.is_active = 1) AS gateways
+      (SELECT COUNT(*) FROM iot_devices d WHERE ? = 1 AND d.business_id = b.id AND d.device_type = 'sensor_gateway' AND d.is_active = 1) AS gateways
     FROM businesses b WHERE id = ? LIMIT 1
-  `).bind(params.id).first<{ id: string; name: string; slug: string; status: string; plan_tier: string;
+  `).bind(isAppFeatureReleased('temps') ? 1 : 0, params.id).first<{ id: string; name: string; slug: string; status: string; plan_tier: string;
     contact_email: string | null; contact_phone: string | null; created_at: number; members: number; gateways: number }>();
   if (!business) error(404, 'Business not found.');
   const subscriptions = activeView === 'overview' ? await locals.DB.prepare(`
@@ -28,7 +29,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     canViewApplication: staff.role !== 'equipment', canViewSecurity: staff.role === 'owner',
     support: activeView === 'support' ? await listSupportRequests(locals.DB, url, { staff }, business.id) : null,
     diagnostics: activeView === 'application' ? await loadRequestDiagnostics(locals.DB, staff.role, url, business.id, now) : null,
-    equipment: activeView === 'equipment' ? await loadGatewayAttention(locals.DB, url, business.id, now) : null,
+    equipment: isAppFeatureReleased('temps') && activeView === 'equipment' ? await loadGatewayAttention(locals.DB, url, business.id, now) : null,
     security: activeView === 'security' ? await loadBusinessSecurity(locals.DB, staff.role, business.id, url, now) : null,
     activity: activeView === 'activity' ? await loadRecentStaffActivity(locals.DB, business.id, now) : [] };
 };

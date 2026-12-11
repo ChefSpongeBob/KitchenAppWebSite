@@ -6,6 +6,7 @@ const test = createTestD1();
 const { db, sqlite } = test;
 const now = Math.floor(Date.now() / 1000);
 const load = loadServerModules({ '#lib/server/security.ts': { checkRateLimit: async () => ({ allowed: true }) } });
+const featureRelease = load('src/lib/features/appFeatures.ts');
 const support = load('src/lib/server/platformSupport.ts');
 const overview = load('src/lib/server/platformStaffOverview.ts');
 function insert(table, row) {
@@ -111,6 +112,18 @@ try {
   insert('iot_devices', { id: 'online-b', business_id: 'b', device_type: 'sensor_gateway', external_device_id: 'online-b', display_name: 'Gateway', key_hash: 'PRIVATE GATEWAY', key_prefix: 'PRIVATE', last_seen_at: now, created_at: now, updated_at: now });
   insert('platform_request_metrics', { scope_key: 'platform', bucket: Math.floor(now / 3600) * 3600, success_samples: 2, sample_duration_ms: 400, server_errors: 7 });
   insert('operational_events', { id: 'failed-a', business_id: 'a', event_type: 'test', category: 'onboarding', body: 'PRIVATE EMAIL BODY', title: 'PRIVATE TITLE', delivery_status: 'failed', created_at: now, updated_at: now });
+  featureRelease.TEMPERATURE_MONITORING_RELEASED = false;
+  const pendingBefore = test.queryCount;
+  const pendingFleet = await overview.loadStaffOverview(db, 'owner', staffUrl, now + 40);
+  assert.equal(test.queryCount - pendingBefore, 7, 'Pending sensors skip the gateway query');
+  assert.equal(pendingFleet.gateways.total, 0);
+  assert.equal(pendingFleet.activeBusinesses, 37);
+  assert.equal(pendingFleet.delivery.failed, 1);
+  const pendingEquipmentBefore = test.queryCount;
+  const pendingEquipment = await overview.loadStaffOverview(db, 'equipment', staffUrl, now);
+  assert.equal(test.queryCount - pendingEquipmentBefore, 1);
+  assert.equal(pendingEquipment.gateways.total, 0);
+  featureRelease.TEMPERATURE_MONITORING_RELEASED = true;
   const before = test.queryCount;
   const fleet = await overview.loadStaffOverview(db, 'owner', staffUrl, now + 40);
   assert.equal(test.queryCount - before, 8, 'Fleet query count stays constant regardless of businesses');

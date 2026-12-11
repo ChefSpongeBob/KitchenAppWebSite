@@ -42,6 +42,30 @@ try {
         target_id: kind === 'recipe' ? (business === 'a' ? '1' : '2') : `${kind}-${business}`, created_at: now });
     }
   }
+  definitions.TEMPERATURE_MONITORING_RELEASED = false;
+  for (const role of ['owner', 'manager', 'staff', 'external']) {
+    assert.equal(definitions.canRoleAccessFeature('all', role, 'temps'), false);
+    assert.equal(definitions.canRoleAccessFeature('all', role, 'lists'), true);
+  }
+  await setModes({ temps: 'admin' });
+  const matrix = load('src/routes/admin/feature-matrix/+page.server.ts');
+  const visibleFeatures = (await matrix.load({ locals: await locals() })).features;
+  assert.equal(visibleFeatures.some((feature) => feature.key === 'temps'), false);
+  const matrixFields = Object.fromEntries(visibleFeatures.map((feature) => [`feature_${feature.key}`, feature.mode]));
+  assert.equal((await matrix.actions.save({ request: formRequest(matrixFields), locals: await locals() })).success, true);
+  assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'off');
+  assert.equal(sqlite.prepare("SELECT mode FROM app_feature_flags_business WHERE business_id='a' AND feature_key='temps'").get().mode, 'admin');
+  insert('users', { id: 'staff-a', email: 'staff-a@example.invalid', email_normalized: 'staff-a@example.invalid', created_at: now, updated_at: now });
+  insert('business_users', { business_id: 'a', user_id: 'staff-a', role: 'staff', permission_template: 'staff', created_at: now, updated_at: now });
+  insert('employee_role_permissions', { business_id: 'a', user_id: 'staff-a', permission_key: 'manage_devices', is_enabled: 1, updated_at: now });
+  assert.equal((await admin.updateUserCapabilityOverrides(formRequest({ user_id: 'staff-a' }), await locals())).success, true);
+  assert.equal(sqlite.prepare("SELECT is_enabled FROM employee_role_permissions WHERE business_id='a' AND user_id='staff-a' AND permission_key='manage_devices'").get().is_enabled, 1);
+  insert('business_positions', { id: 'position-a', business_id: 'a', name: 'Cook', account_type: 'staff', base_template: 'staff', created_at: now, updated_at: now });
+  insert('business_position_permissions', { business_id: 'a', position_id: 'position-a', permission_key: 'manage_devices', is_enabled: 1, updated_at: now });
+  assert.equal((await admin.updateBusinessPosition(formRequest({ position_id: 'position-a', name: 'Cook', account_type: 'staff' }), await locals())).success, true);
+  assert.equal(sqlite.prepare("SELECT is_enabled FROM business_position_permissions WHERE business_id='a' AND position_id='position-a' AND permission_key='manage_devices'").get().is_enabled, 1);
+  definitions.TEMPERATURE_MONITORING_RELEASED = true;
+  assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'admin');
   assert.equal((await attachments.loadItemAttachmentsForItems(db, 'a', 'list_item', ['item-a'])).get('item-a').length, 3);
   for (const [feature, kind] of [['recipes', 'recipe'], ['documents', 'document'], ['menus', 'menu']]) {
     await setModes({ ...definitions.defaultAppFeatureModes, [feature]: 'off' });
@@ -130,6 +154,12 @@ try {
   }
   for (const path of ['/app', '/admin', '/admin/feature-matrix', '/admin/onboarding', '/settings', '/reports/onboarding']) assert.equal((await probe(path)).resolved, true, path);
   await setModes(definitions.defaultAppFeatureModes);
+  const hookFeatures = hookLoad('src/lib/features/appFeatures.ts');
+  hookFeatures.TEMPERATURE_MONITORING_RELEASED = false;
+  for (const path of ['/temper', '/api/temps', '/admin/sensors', '/reports/temperature', '/reports/temperature.csv']) {
+    assert.equal((await probe(path)).resolved, false, `${path} must remain unavailable while pending`);
+  }
+  hookFeatures.TEMPERATURE_MONITORING_RELEASED = true;
   for (const path of gatedPaths) assert.equal((await probe(path)).resolved, true, `${path} should be restored when enabled`);
   const routePaths = new Set();
   function inventory(directory = 'src/routes') {

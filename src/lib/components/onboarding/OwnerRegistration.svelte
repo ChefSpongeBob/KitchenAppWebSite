@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { PLAN_PRICES, SENSOR_PRICING } from '#lib/billing/pricing.ts';
@@ -383,7 +384,7 @@
 								<button type="button" class:active={planTier === 'medium'} on:click={() => (planTier = 'medium')} aria-pressed={planTier === 'medium'}><span><strong>Medium</strong><small>Up to 75 employees</small></span><b>${PLAN_PRICES.growth}/mo</b></button>
 								<button type="button" class:active={planTier === 'large'} on:click={() => (planTier = 'large')} aria-pressed={planTier === 'large'}><span><strong>Large</strong><small>Up to 250 employees</small></span><b>${PLAN_PRICES.enterprise}/mo</b></button>
 							</div>
-							<p class="plan-note">Temperature monitoring is optional: ${SENSOR_PRICING.baseMonthly}/month for up to {SENSOR_PRICING.includedSensors} sensors, then ${SENSOR_PRICING.additionalSensorMonthly}/month per additional sensor. Supported quantities depend on approved equipment.</p>
+							<p class="plan-note">{#if isAppFeatureReleased('temps')}Temperature monitoring is optional: ${SENSOR_PRICING.baseMonthly}/month for up to {SENSOR_PRICING.includedSensors} sensors, then ${SENSOR_PRICING.additionalSensorMonthly}/month per additional sensor. Supported quantities depend on approved equipment.{:else}Temperature monitoring is coming soon, pending regulatory approval.{/if}</p>
 						{:else}
 							<div class="final-step">
 								<img src="/crimini-full-logo.jpg" alt="Crimini by NexusNorthSystemsTech, LLC" />

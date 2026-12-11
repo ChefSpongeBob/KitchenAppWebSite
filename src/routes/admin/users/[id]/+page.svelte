@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import Layout from '#lib/components/ui/Layout.svelte';
 	import PageHeader from '#lib/components/ui/PageHeader.svelte';
 	import ManagerSectionNav from '#lib/components/ui/ManagerSectionNav.svelte';
@@ -982,7 +983,7 @@
 					>
 						<input type="hidden" name="user_id" value={data.employee.id} />
 						<div class="capability-list">
-							{#each businessCapabilityOptions as capability}<label class="check-row"
+							{#each businessCapabilityOptions.filter((capability) => capability.value !== 'manage_devices' || isAppFeatureReleased('temps')) as capability}<label class="check-row"
 									><input
 										type="checkbox"
 										name="capabilities"

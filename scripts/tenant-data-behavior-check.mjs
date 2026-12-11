@@ -68,12 +68,16 @@ try {
 
   const features = load('src/lib/server/appFeatures.ts');
   const definitions = load('src/lib/features/appFeatures.ts');
+  definitions.TEMPERATURE_MONITORING_RELEASED = false;
   const changes = () => sqlite.prepare('SELECT total_changes() n').get().n;
   const readChanges = changes();
   const readQueries = test.queryCount;
-  assert.deepEqual(await features.loadAppFeatureModes(db, 'a'), definitions.defaultAppFeatureModes);
+  assert.deepEqual(await features.loadAppFeatureModes(db, 'a'), { ...definitions.defaultAppFeatureModes, temps: 'off' });
   assert.equal(changes(), readChanges, 'Reading feature defaults must not issue seed writes');
   assert.equal(test.queryCount - readQueries, 1);
+  definitions.TEMPERATURE_MONITORING_RELEASED = true;
+  assert.deepEqual(await features.loadAppFeatureModes(db, 'a'), definitions.defaultAppFeatureModes);
+  definitions.TEMPERATURE_MONITORING_RELEASED = false;
   await features.saveAppFeatureModes(db, { todo: 'off' }, null, 'b');
   const previous = await features.loadAppFeatureModes(db, 'a');
   sqlite.exec("CREATE TRIGGER test_feature_failure BEFORE INSERT ON app_feature_flags_business WHEN NEW.business_id='a' AND NEW.feature_key='whiteboard' BEGIN SELECT RAISE(ABORT,'feature failure'); END");

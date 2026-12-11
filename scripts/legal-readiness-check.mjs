@@ -70,18 +70,23 @@ function component(source, dependencies = {}) {
 
 const load = loadServerModules();
 const company = 'NexusNorthSystemsTech, LLC';
+const featureRelease = load('src/lib/features/appFeatures.ts');
+featureRelease.TEMPERATURE_MONITORING_RELEASED = false;
 const dependencies = {
   '#lib/components/ui/Layout.svelte': component('<slot />'),
   '#lib/billing/pricing.ts': load('src/lib/billing/pricing.ts'),
+  '#lib/features/appFeatures.ts': featureRelease,
+  'svelte': { onMount() {} },
   '$app/forms': { enhance() {} },
   '#lib/components/staff/SupportRequestForm.svelte': component(''),
   '#lib/components/staff/SupportQueue.svelte': component(''),
   '#lib/components/staff/SupportConversation.svelte': component('')
 };
 const publicPages = {};
-for (const route of ['privacy', 'terms', 'billing-terms', 'account-deletion', 'about', 'support']) {
+for (const route of ['privacy', 'terms', 'billing-terms', 'account-deletion', 'about', 'support', 'pricing', 'features', 'how-it-works']) {
   publicPages[route] = component(read(`src/routes/${route}/+page.svelte`), dependencies).default;
 }
+publicPages.home = component(read('src/routes/+page.svelte'), dependencies).default;
 const anonymousDeletionData = await load('src/routes/account-deletion/+page.server.ts').load({
   locals: {}, url: new URL('https://criminiops.com/account-deletion'), setHeaders() {}
 });
@@ -104,8 +109,19 @@ const agreementDate = new Date(agreement.LIABILITY_AGREEMENT_VERSION + 'T12:00:0
 assert.ok(termsText.includes('Effective ' + agreementDate), 'New acceptance version must match the displayed Terms date');
 const billingText = pageText('billing-terms');
 assert.match(billingText, /Small at \$29 per month, Medium at \$49 per month, and Large at \$69 per month/);
-assert.match(billingText, /\$17 per month for up to 12 active sensors, plus \$2 per month for each additional active sensor/);
-assert.match(billingText, /Temperature hardware is not yet released for general sale/);
+assert.match(billingText, /Temperature monitoring is coming soon and is not currently available for purchase/);
+assert.doesNotMatch(billingText, /\$17 per month for up to 12 active sensors/);
+assert.match(pageText('about'), /Temperature monitoring is coming soon/);
+assert.match(pageText('home'), /Temperature monitoring is coming soon, pending regulatory approval/);
+assert.match(pageText('features'), /Temperature monitoring shown in previews is coming soon, pending regulatory approval/);
+assert.match(pageText('how-it-works'), /Temperature monitoring is coming soon, pending regulatory approval/);
+assert.match(pageText('pricing'), /Temperature monitoring is coming soon, pending regulatory approval/);
+assert.match(render(publicPages.home, { props: {} }).body, /<img\b/);
+featureRelease.TEMPERATURE_MONITORING_RELEASED = true;
+const releasedBillingText = pageText('billing-terms');
+assert.match(releasedBillingText, /\$17 per month for up to 12 active sensors, plus \$2 per month for each additional active sensor/);
+assert.match(releasedBillingText, /Temperature hardware is not yet released for general sale/);
+featureRelease.TEMPERATURE_MONITORING_RELEASED = false;
 assert.match(billingText, /pending or unverifiable purchase does not activate paid access/);
 assert.match(billingText, /Purchase and restore options depend on the enabled billing channel/);
 assert.ok(billingText.includes(company));

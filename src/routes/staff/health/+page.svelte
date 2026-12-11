@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
   import { page as pageState } from '$app/state';
   import { toStore } from 'svelte/store';
   const page = toStore(() => ({ ...pageState }));
@@ -30,7 +31,7 @@
     {/if}
   </dl>
 
-  <section aria-labelledby="health-gateways">
+  {#if isAppFeatureReleased('temps')}<section aria-labelledby="health-gateways">
     <h2 id="health-gateways">Gateway Connections</h2>
     <div class="staff-table-wrap"><table>
       <thead><tr><th>Gateway</th><th>Serial</th><th>Last Contact</th><th>Status</th></tr></thead>
@@ -43,7 +44,7 @@
       <span>Page {data.controls.gatewayPage}</span>
       {#if data.moreGateways && data.controls.gatewayPage < 1000}<a href={viewUrl({ gateways: String(data.controls.gatewayPage + 1) })}>Next</a>{/if}
     </nav>
-  </section>
+  </section>{/if}
 
   {#if data.delivery}
     <section aria-labelledby="health-jobs">
@@ -84,11 +85,11 @@
 {:else}
   <nav class="staff-business-tabs" aria-label="System health views">
     {#if data.canViewApplication}<a href="?view=application" aria-current={data.view === 'application' ? 'page' : undefined}>Application</a>{/if}
-    <a href="?view=equipment" aria-current={data.view === 'equipment' ? 'page' : undefined}>Equipment</a>
+    {#if isAppFeatureReleased('temps')}<a href="?view=equipment" aria-current={data.view === 'equipment' ? 'page' : undefined}>Equipment</a>{/if}
     {#if data.canViewApplication}<a href="?view=delivery" aria-current={data.view === 'delivery' ? 'page' : undefined}>Notifications</a>{/if}
   </nav>
   {#if data.diagnostics}<RequestDiagnostics data={data.diagnostics} />{/if}
-  {#if data.equipment}<GatewayStatus data={data.equipment} />{/if}
+  {#if isAppFeatureReleased('temps') && data.equipment}<GatewayStatus data={data.equipment} />{/if}
   {#if data.failures}
     <form method="GET" class="staff-toolbar"><input type="hidden" name="view" value="delivery" /><label>Period<select name="hours" value={String(data.failures.hours)}><option value="1">This Hour</option><option value="24">24 Hours</option><option value="168">7 Days</option></select></label><button type="submit">Apply</button></form>
     <h2>Recorded Notification Failures</h2>

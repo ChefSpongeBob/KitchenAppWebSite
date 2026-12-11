@@ -134,7 +134,7 @@ expect('migrations/0101_billing_prices_and_sensor_addon.sql', 'launch store pric
   source.includes("WHEN 'crimini.plan.large.monthly' THEN 6900")
 );
 
-expect('migrations/0101_billing_prices_and_sensor_addon.sql', 'temperature monitoring is an active standalone add-on', (source) =>
+expect('migrations/0101_billing_prices_and_sensor_addon.sql', 'historical catalog retains the standalone temperature add-on', (source) =>
   source.includes("WHERE product_id = 'crimini.addon.temps.monthly'") &&
   source.includes('price_cents = 1700') &&
   source.includes('addon_temp_monitoring = 1') &&
@@ -153,21 +153,21 @@ expect('src/routes/register/+page.server.ts', 'registration leaves the optional 
   !source.includes('tempMonitoringIncludedForPlan')
 );
 
-expect('src/routes/billing/+page.server.ts', 'local billing conversion accepts the explicit sensor add-on selection', (source) =>
+expect('src/routes/billing/+page.server.ts', 'billing conversion retains the sensor selection path for release', (source) =>
   source.includes("form.get('addon_temp_monitoring')") &&
   !source.includes('tempMonitoringIncludedForPlan')
 );
 
-expect('src/routes/api/billing/products/+server.ts', 'billing products API exposes active standalone add-ons', (source) =>
+expect('src/routes/api/billing/products/+server.ts', 'billing products API uses the server catalog', (source) =>
   source.includes('products.map((product)') &&
   !source.includes('product.addon_temp_monitoring === 1 && !product.plan_tier')
 );
 
-expect('src/routes/api/billing/native-purchase/+server.ts', 'native purchase accepts the standalone temperature product', (source) =>
+expect('src/routes/api/billing/native-purchase/+server.ts', 'native purchase retains the standalone receipt verification path', (source) =>
   !source.includes('product.addon_temp_monitoring === 1 && !product.plan_tier')
 );
 
-expect('src/lib/server/storeBilling.ts', 'verified standalone entitlement controls temperature monitoring', (source) =>
+expect('src/lib/server/storeBilling.ts', 'verified standalone entitlement remains available for temperature monitoring', (source) =>
   source.includes('entitlement.addon_temp_monitoring === 1 && !entitlement.plan_tier') &&
   !source.includes("activePlan.plan_tier === 'growth' || activePlan.plan_tier === 'enterprise'")
 );

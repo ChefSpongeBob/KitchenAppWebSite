@@ -299,8 +299,10 @@
         <div><span>Staffed Today</span><strong>{data.summary.staffedEmployees}</strong></div>
         <div><span>Schedule Requests</span><strong>{data.summary.schedulePending}</strong></div>
         <div><span>Open Tasks</span><strong>{data.summary.todoActive}</strong></div>
-        <div><span>Temp Exceptions</span><strong>{data.summary.temperatureAnomalies}</strong></div>
-        <div><span>Sensors Online</span><strong>{data.summary.nodesOperational}<small> / {data.summary.nodesTracked}</small></strong></div>
+        {#if data.featureAccess.temps}
+          <div><span>Temp Exceptions</span><strong>{data.summary.temperatureAnomalies}</strong></div>
+          <div><span>Sensors Online</span><strong>{data.summary.nodesOperational}<small> / {data.summary.nodesTracked}</small></strong></div>
+        {/if}
       </div>
     </section>
 

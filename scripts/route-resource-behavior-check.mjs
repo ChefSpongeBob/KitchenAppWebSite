@@ -132,6 +132,12 @@ try {
   assert.equal(summary.value.latest.length, 25); assert.equal(summary.value.history.length, 50);
   const home = load('src/routes/app/+page.server.ts');
   const homeEvent = { locals, url: new URL('https://criminiops.com/app') };
+  load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = false;
+  const pendingDashboard = await measure('dashboard-temps-pending', () => home.load(homeEvent), 16, 12000);
+  assert.deepEqual(pendingDashboard.value.nodeTemps, []);
+  assert.equal(pendingDashboard.queries.some(query => /FROM temps|FROM temperature_sensor_nodes/.test(query.sql)), false);
+  assert.doesNotMatch(renderHome(pendingDashboard.value), /Kitchen Temps|temps-overview/);
+  load('src/lib/features/appFeatures.ts').TEMPERATURE_MONITORING_RELEASED = true;
   const dashboard = await measure('dashboard', () => home.load(homeEvent), 16, 12000);
   assert.deepEqual(dashboard.value.nodeTemps.map(node => node.sensorId), [1, 2, 3]);
   assert.equal('tempSeries' in dashboard.value, false);

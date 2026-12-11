@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import { TEMPERATURE_GATEWAY_ONLINE_WINDOW_SECONDS } from '#lib/temperatureTiming.ts';
+import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import { staffPageNumber, type PlatformStaffRole } from '#lib/server/platformStaff.ts';
 
 type DB = App.RuntimeEnv['DB'];
@@ -55,13 +56,13 @@ export async function loadStaffHealth(db: DB, role: PlatformStaffRole, url: URL,
     .bind(businessId).first<{ id: string; name: string }>();
   if (!business) error(404, 'Business not found.');
 
-  const gatewayRows = await db.prepare(`
+  const gatewayRows = isAppFeatureReleased('temps') ? await db.prepare(`
     SELECT id, external_device_id, display_name, last_seen_at
     FROM iot_devices WHERE business_id = ? AND device_type = 'sensor_gateway'
       AND is_active = 1 AND revoked_at IS NULL
     ORDER BY id LIMIT ? OFFSET ?
   `).bind(businessId, PAGE_SIZE + 1, (gatewayPage - 1) * PAGE_SIZE)
-    .all<{ id: string; external_device_id: string; display_name: string; last_seen_at: number | null }>();
+    .all<{ id: string; external_device_id: string; display_name: string; last_seen_at: number | null }>() : { results: [] };
   const gateways = gatewayRows.results.slice(0, PAGE_SIZE).map(row => ({
     ...row, connection: gatewayConnection(row.last_seen_at, now)
   }));

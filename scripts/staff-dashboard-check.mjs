@@ -6,6 +6,7 @@ const test = createTestD1();
 const { sqlite, db } = test;
 const now = Math.floor(Date.now() / 1000);
 const load = loadServerModules();
+const featureRelease = load('src/lib/features/appFeatures.ts');
 const collector = load('src/lib/server/platformDiagnostics.ts');
 const dashboard = load('src/lib/server/platformStaffDashboard.ts');
 function insert(table, row) {
@@ -117,6 +118,14 @@ try {
   await assert.rejects(dashboard.loadBusinessSecurity(db, 'support', 'a', view), { status: 403 });
   await assert.rejects(dashboard.loadBusinessSecurity(db, 'equipment', 'a', view), { status: 403 });
   const staffRoot = load('src/routes/staff/+page.server.ts');
+  featureRelease.TEMPERATURE_MONITORING_RELEASED = false;
+  const pendingHome = await staffRoot.load({ locals: { DB: db, userId: 'owner', sessionId: 'owner-session' }, url: view });
+  assert.equal(pendingHome.overview.gateways.total, 0);
+  const detail = load('src/routes/staff/businesses/[id]/+page.server.ts');
+  const detailEvent = { locals: { DB: db, userId: 'owner', sessionId: 'owner-session' }, params: { id: 'a' }, url: view };
+  assert.equal((await detail.load(detailEvent)).business.gateways, 0);
+  featureRelease.TEMPERATURE_MONITORING_RELEASED = true;
+  assert.equal((await detail.load(detailEvent)).business.gateways, 2);
   for (const role of ['owner', 'support', 'equipment']) {
     const locals = { DB: db, userId: role, sessionId: role + '-session' };
     const home = await staffRoot.load({ locals, url: view });

@@ -1,7 +1,7 @@
 import { dev } from '$app/env';
 import { prepareHrRevision } from '#lib/server/hrRecordHistory.ts';
 import { requireFeatureAccess } from '#lib/server/featureAccess.ts';
-import { documentFeatureKey } from '#lib/features/appFeatures.ts';
+import { documentFeatureKey, isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 import { fail, redirect } from '@sveltejs/kit';
 import type { ReadableStream as WorkerReadableStream } from '@cloudflare/workers-types';
 import {
@@ -1685,6 +1685,7 @@ async function savePositionCapabilityOverrides(
   const now = Math.floor(Date.now() / 1000);
   const statements: Array<ReturnType<D1['prepare']>> = [];
   for (const capability of ALL_BUSINESS_CAPABILITIES) {
+    if (capability === 'manage_devices' && !isAppFeatureReleased('temps')) continue;
     if (!actorIsOwner && (capability === 'manage_managers' || !actorCapabilities.has(capability))) {
       continue;
     }
@@ -5566,6 +5567,7 @@ export async function updateUserCapabilityOverrides(request: Request, locals: Ap
   const statements: Array<ReturnType<D1['prepare']>> = [];
 
   for (const capability of ALL_BUSINESS_CAPABILITIES) {
+    if (capability === 'manage_devices' && !isAppFeatureReleased('temps')) continue;
     if (!actorIsOwner && (capability === 'manage_managers' || !actorCapabilities.has(capability))) continue;
     const desired = selected.has(capability);
     const defaultEnabled = targetDefaults.has(capability);

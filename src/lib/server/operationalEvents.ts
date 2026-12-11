@@ -1,5 +1,5 @@
 import { dev } from '$app/env';
-import type { AppFeatureKey } from '#lib/features/appFeatures.ts';
+import { isAppFeatureReleased, type AppFeatureKey } from '#lib/features/appFeatures.ts';
 import { getAppBaseUrl, renderCriminiEmail, sendTransactionalEmail } from '#lib/server/email.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
@@ -927,7 +927,7 @@ function eventFeature(event: OperationalEventRow): AppFeatureKey | null {
   if (event.event_type.startsWith('schedule.')) return 'scheduling';
   if (event.event_type.startsWith('list.')) return 'lists';
   if (event.event_type.startsWith('todo.')) return 'todo';
-  if (event.event_type.startsWith('temperature.')) return 'temps';
+  if (event.category === 'temperature' || event.event_type.startsWith('temperature.')) return 'temps';
   if (event.event_type.startsWith('waste.')) return 'waste_tracker';
   if (event.event_type.startsWith('announcement.')) return 'announcements';
   return null;
@@ -965,7 +965,7 @@ export async function processOperationalEvents(db: DB, args: ProcessOperationalE
       const feature = eventFeature(event);
       const delivery = event.expires_at !== null && event.expires_at <= now
         ? { status: 'skipped' as const, reason: 'Event expired before delivery.' }
-        : feature && disabledFeatures.has(`${event.business_id}:${feature}`)
+        : feature && (!isAppFeatureReleased(feature) || disabledFeatures.has(`${event.business_id}:${feature}`))
         ? { status: 'skipped' as const, reason: 'Feature disabled for this workspace.' }
         : await deliverEventByEmail(db, args.env, event);
       if (delivery.status === 'sent') {

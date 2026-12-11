@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import { enhance } from '$app/forms';
 	import Layout from '#lib/components/ui/Layout.svelte';
 	import ManagerSectionNav from '#lib/components/ui/ManagerSectionNav.svelte';
@@ -256,7 +257,7 @@
 				<div><span>Plan</span><strong>{planLabel(data.business.planTier)}</strong></div>
 				<div><span>Status</span><strong>{billingState}</strong></div>
 				<div><span>Purchase Channel</span><strong>{billingChannel}</strong></div>
-				<div><span>Temperature Sensors</span><strong>{data.registeredSensorCount}</strong></div>
+				{#if isAppFeatureReleased('temps')}<div><span>Temperature Sensors</span><strong>{data.registeredSensorCount}</strong></div>{/if}
 			</div>
 		</section>
 
@@ -307,7 +308,7 @@
 						</div>
 					{/if}
 
-					<div class="sensor-usage">
+					{#if isAppFeatureReleased('temps')}<div class="sensor-usage">
 						<strong>Temperature monitoring</strong>
 						<span
 							>{data.registeredSensorCount} active {data.registeredSensorCount === 1
@@ -315,7 +316,7 @@
 								: 'sensors'}</span
 						>
 						<small>Add-on monthly rate at this count: ${sensorEstimate}.</small>
-					</div>
+					</div>{/if}
 
 					<div class="button-row">
 						<button
@@ -346,10 +347,10 @@
 				{#if data.localMode}
 					<form method="POST" action="?/convert" class="dev-convert" use:enhance>
 						<input type="hidden" name="plan_tier" value={selectedPlan} />
-						<label class="local-addon">
+						{#if isAppFeatureReleased('temps')}<label class="local-addon">
 							<input type="checkbox" bind:checked={addOnTempMonitoring} />
 							<span>Activate temperature monitoring locally</span>
-						</label>
+						</label>{/if}
 						<input
 							type="hidden"
 							name="addon_temp_monitoring"

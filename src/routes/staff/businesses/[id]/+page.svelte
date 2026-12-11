@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
   import { page as pageState } from '$app/state';
   import { toStore } from 'svelte/store';
   const page = toStore(() => ({ ...pageState }));
@@ -9,7 +10,7 @@
   export let data: PageData;
   const date = (value: number | null) => value ? new Date(value * 1000).toLocaleDateString() : 'Not set';
   const time = (value: number) => new Date(value * 1000).toLocaleString();
-  const tabs = [['overview', 'Overview'], ['application', 'Application'], ['equipment', 'Equipment'], ['support', 'Support'], ['security', 'Security'], ['activity', 'Staff Activity']];
+  const tabs = [['overview', 'Overview'], ['application', 'Application'], ['equipment', 'Equipment'], ['support', 'Support'], ['security', 'Security'], ['activity', 'Staff Activity']].filter(([view]) => view !== 'equipment' || isAppFeatureReleased('temps'));
   function securityNext() {
     const params = new URLSearchParams($page.url.searchParams.toString());
     if (data.security?.next) params.set('securityAfter', data.security.next);
@@ -20,14 +21,14 @@
 {#if data.activeView === 'overview'}
 <dl class="staff-summary">
   <div><dt>Plan</dt><dd>{{ starter: 'Small', growth: 'Medium', enterprise: 'Large' }[data.business.plan_tier] ?? data.business.plan_tier}</dd></div>
-  <div><dt>Members</dt><dd>{data.business.members}</dd></div><div><dt>Gateways</dt><dd>{data.business.gateways}</dd></div>
+  <div><dt>Members</dt><dd>{data.business.members}</dd></div>{#if isAppFeatureReleased('temps')}<div><dt>Gateways</dt><dd>{data.business.gateways}</dd></div>{/if}
 </dl>
 <details class="staff-panel"><summary>Business Details</summary><dl class="staff-summary">
   <div><dt>Business ID</dt><dd>{data.business.id}</dd></div>
   <div><dt>Status</dt><dd>{data.business.status}</dd></div>
   <div><dt>Plan</dt><dd>{{ starter: 'Small', growth: 'Medium', enterprise: 'Large' }[data.business.plan_tier] ?? data.business.plan_tier}</dd></div>
   <div><dt>Members</dt><dd>{data.business.members}</dd></div>
-  <div><dt>Gateways</dt><dd>{data.business.gateways}</dd></div>
+  {#if isAppFeatureReleased('temps')}<div><dt>Gateways</dt><dd>{data.business.gateways}</dd></div>{/if}
   <div><dt>Created</dt><dd>{date(data.business.created_at)}</dd></div>
   <div><dt>Business Email</dt><dd>{data.business.contact_email || 'Not set'}</dd></div>
   <div><dt>Business Phone</dt><dd>{data.business.contact_phone || 'Not set'}</dd></div>
@@ -43,7 +44,7 @@
 </nav>
 {#if data.activeView === 'overview'}
 <nav class="staff-toolbar" aria-label="Business staff tools">
-  <a href={`/staff/equipment?business=${encodeURIComponent(data.business.id)}`}>Equipment</a>
+  {#if isAppFeatureReleased('temps')}<a href={`/staff/equipment?business=${encodeURIComponent(data.business.id)}`}>Equipment</a>{/if}
   <a href={`/staff/health?business=${encodeURIComponent(data.business.id)}`}>System Health</a>
 </nav>
 <h2>Store Subscriptions</h2>
@@ -54,7 +55,7 @@
 </table></div>
 {:else if data.diagnostics}
   <RequestDiagnostics data={data.diagnostics} businessId={data.business.id} />
-{:else if data.equipment}
+{:else if isAppFeatureReleased('temps') && data.equipment}
   <GatewayStatus data={data.equipment} businessId={data.business.id} />
 {:else if data.support}
   <nav class="staff-toolbar"><a href={`/staff/support?business=${encodeURIComponent(data.business.id)}&new=1`}>Record Request</a><a href={`/staff/support?business=${encodeURIComponent(data.business.id)}`}>Filter Requests</a></nav>

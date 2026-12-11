@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Layout from '#lib/components/ui/Layout.svelte';
+	import { isAppFeatureReleased } from '#lib/features/appFeatures.ts';
 	import { PLAN_PRICES, SENSOR_PRICING } from '#lib/billing/pricing.ts';
 </script>
 
@@ -29,6 +30,7 @@
 
 		<div class="legal-section">
 			<h2>Temperature Monitoring</h2>
+			{#if isAppFeatureReleased('temps')}
 			<p>
 				Temperature monitoring is optional and is not included automatically with a workspace plan.
 				The service costs ${SENSOR_PRICING.baseMonthly} per month for up to
@@ -44,6 +46,9 @@
 				charged. Removing a sensor from active service affects future billing adjustments and does
 				not retroactively refund a completed billing period.
 			</p>
+			{:else}
+			<p>Temperature monitoring is coming soon and is not currently available for purchase.</p>
+			{/if}
 		</div>
 
 		<div class="legal-section">

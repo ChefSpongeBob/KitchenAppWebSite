@@ -4,7 +4,7 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { env, waitUntil } from 'cloudflare:workers';
 import { hashSessionToken } from '#lib/server/auth.ts';
 import { workspaceIntentFailure } from '#lib/server/workspaceIntent.ts';
-import { canRoleAccessFeature, resolveFeatureKeyForUrl } from '#lib/features/appFeatures.ts';
+import { canRoleAccessFeature, isAppFeatureReleased, resolveFeatureKeyForUrl } from '#lib/features/appFeatures.ts';
 import { loadAppFeatureModes } from '#lib/server/appFeatures.ts';
 import { ensureTenantSchema } from '#lib/server/tenant.ts';
 import {
@@ -464,6 +464,9 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 				}
 				if (!staffVerified) {
 					throw redirect(303, `/staff/security?next=${encodeURIComponent(pathname + event.url.search)}`);
+				}
+				if (pathname === '/staff/equipment' && !isAppFeatureReleased('temps')) {
+					throw redirect(303, '/staff');
 				}
 				return resolveWithNoStore();
 			}
