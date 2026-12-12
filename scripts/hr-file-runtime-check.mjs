@@ -16,6 +16,7 @@ const foreignKey = 'businesses/b/employee-onboarding/foreign/private.pdf';
 const { outputFiles } = await build({
   stdin: { resolveDir: process.cwd(), sourcefile: 'hr-file-runtime.ts', contents: `
     import {updateEmployeeOnboardingTemplateItem,deleteEmployeeOnboardingTemplateItem,verifyEmployeeI9} from './src/lib/server/admin.ts';
+    import {actions as employeeActions} from './src/routes/admin/users/[id]/+page.server.ts';
     import {GET as media} from './src/routes/api/documents/media/[...key]/+server.ts';
     import {pdfFile} from './scripts/helpers/test-files.mjs';
     let pauseNext=false,waiting=false;
@@ -27,7 +28,7 @@ const { outputFiles } = await build({
         await db.batch(${JSON.stringify(schema)}.map(sql=>db.prepare(sql)));
         const statements=[];
         for(const id of ['a','b']) statements.push(db.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
-        for(const [id,business,role] of [['owner','a','owner'],['employee','a','staff'],['manager','a','manager'],['foreign','b','owner']]) {
+        for(const [id,business,role] of [['owner','a','owner'],['employee','a','staff'],['direct','a','staff'],['manager','a','manager'],['foreign','b','owner']]) {
           statements.push(db.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
           statements.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
         }
@@ -51,6 +52,19 @@ const { outputFiles } = await build({
       const actor=url.searchParams.get('actor')||'owner',businessId=actor==='foreign'?'b':'a';
       const bucket={async put(...args){const result=await bindings.DOC_MEDIA.put(...args);if(pauseNext){pauseNext=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('Isolated upload pause timed out');}return result;},delete:keys=>bindings.DOC_MEDIA.delete(keys)};
       const locals={DB:db,env:{...bindings,SENSITIVE_DATA_KEY:'isolated-file-runtime-history-encryption-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},MEDIA_BUCKET:bucket,userId:actor,businessId,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'};
+      if(path==='/direct-upload') {
+        const form=new FormData();form.set('file',pdfFile('completed-i9.pdf'));
+        const result=await employeeActions.upload_completed_i9({request:new Request(request.url,{method:'POST',body:form}),locals,params:{id:'direct'}});
+        return Response.json({status:result.status||200,success:result.success||false});
+      }
+      if(path==='/direct-state') return Response.json({
+        records:(await db.prepare("SELECT id,file_url,status FROM employee_compliance_documents WHERE business_id='a' AND user_id='direct' AND document_type='i9_direct' ORDER BY rowid").all()).results,
+        packets:(await db.prepare("SELECT COUNT(*) n FROM employee_onboarding_packages WHERE user_id='direct'").first()).n,
+        audits:(await db.prepare("SELECT actor_user_id,metadata_json FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read' AND user_id='direct' ORDER BY rowid").all()).results});
+      if(path==='/direct-media') {
+        const record=await db.prepare("SELECT file_url FROM employee_compliance_documents WHERE business_id='a' AND user_id='direct' AND document_type='i9_direct' ORDER BY rowid LIMIT 1").first();
+        return media({params:{key:record.file_url.replace('/api/documents/media/','')},locals,request});
+      }
       if(path==='/template'||path==='/verify'||path==='/delete') {
         const form=new FormData(),pdf=name=>url.searchParams.has('invalid') ? new File(['not a PDF'],name,{type:'application/pdf'}) : pdfFile(name);
         if(path==='/template') {
@@ -89,7 +103,7 @@ const runtime = new Miniflare({ host: '127.0.0.1', port: 0, cf: false, telemetry
     manifest: { mainModule: 'index.js', modules: { 'index.js': { type: 'esm', contents: outputFiles[0].text } } } },
   dev: { outboundService: { type: 'fetcher', handler: () => { throw Error('HR file tests must not send external requests'); } } }
 }] });
-async function response(path) { return runtime.dispatchFetch('https://fixture.example.invalid' + path, { method: /^\/(template|verify|delete)/.test(path) ? 'POST' : 'GET' }); }
+async function response(path) { return runtime.dispatchFetch('https://fixture.example.invalid' + path, { method: /^\/(template|verify|delete|direct-upload)/.test(path) ? 'POST' : 'GET' }); }
 async function request(path) {
   const result = await response(path); assert.equal(result.status, 200, await result.clone().text()); return result.json();
 }
@@ -125,5 +139,12 @@ try {
   assert.equal((await response('/media?actor=manager')).status,403);assert.equal((await response('/media?foreign=1')).status,404);
   assert.equal((await request('/delete')).success,true);
   const deleted=await request('/inspect');assert.equal(deleted.template,null);assert.equal(deleted.objects.length,5);assert.ok(deleted.objects.includes(templateKey));assert.ok(deleted.objects.includes(foreignKey));assert.ok(deleted.objects.includes(i9Key));assert.deepEqual(deleted.foreignKeys,[]);
+  assert.equal((await request('/direct-upload')).success,true);assert.equal((await request('/direct-upload')).success,true);
+  const direct=await request('/direct-state');assert.equal(direct.records.length,2);assert.equal(direct.packets,0);
+  assert.notEqual(direct.records[0].file_url,direct.records[1].file_url);assert.ok(direct.records.every(row=>row.status==='stored'));
+  for(const actor of ['owner','direct']) {const file=await response('/direct-media?actor='+actor);assert.equal(file.status,200);assert.ok((await file.text()).startsWith('%PDF-'));}
+  assert.equal((await response('/direct-media?actor=manager')).status,403);assert.equal((await response('/direct-media?actor=foreign')).status,404);
+  const audited=await request('/direct-state');assert.equal(audited.audits.length,2);
+  for(const audit of audited.audits){const metadata=JSON.parse(audit.metadata_json);assert.equal(metadata.recordKind,'direct_i9');assert.equal(metadata.recordId,direct.records[0].id);assert.equal(metadata.packageId,null);}
   console.log('PASS actual Workers/D1/R2: atomic I-9 rollback, barrier-controlled template/verification races, revoked authority, retained files, scoped deletes and private media denial');
 } finally {await runtime.dispose();}

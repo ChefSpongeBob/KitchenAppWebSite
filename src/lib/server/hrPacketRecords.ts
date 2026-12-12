@@ -32,6 +32,7 @@ async function packetActivity(db: DB, businessId: string, userId: string, packag
     SELECT id, action, actor_user_id, created_at, ${packageField} AS packet_id FROM employee_sensitive_record_audit
     WHERE business_id = ?1 AND user_id = ?2 AND substr(action, -5) = '_read'
       AND action <> 'employee_hr_packet_record_read' AND (${packageField} = ?3 OR ${packageField} IS NULL)
+      AND json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.recordKind') IS NOT 'direct_i9'
     ORDER BY created_at DESC, id DESC LIMIT ?4
   ), activity AS (SELECT * FROM changes UNION ALL SELECT * FROM reads)
   SELECT a.*, u.display_name AS actor_name FROM activity a LEFT JOIN users u ON u.id = a.actor_user_id

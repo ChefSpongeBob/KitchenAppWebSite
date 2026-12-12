@@ -51,6 +51,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'acc
       storedFile:await (await bindings.DOC_MEDIA.get(key)).text(),foreignKeys:(await db.prepare('PRAGMA foreign_key_check').all()).results});
     if(path==='/fail'){await db.exec("CREATE TRIGGER fixture_failure BEFORE UPDATE OF fulfilled_at ON account_deletion_requests WHEN NEW.fulfilled_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'synthetic failure');END");return Response.json({ok:true});}
     if(path==='/clear'){await db.exec('DROP TRIGGER fixture_failure');return Response.json({ok:true});}
+    if(path==='/release-workspace-hold'){await db.exec("UPDATE privacy_record_holds SET released_at=unixepoch() WHERE id='late-workspace'");return Response.json({ok:true});}
     try{
       if(path==='/verify'){
         await sendDeletionVerification(locals('employee'),'request','https://criminiops.com');
@@ -60,6 +61,15 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'acc
       if(path==='/delete'){
         const row=await db.prepare("SELECT review_revision FROM account_deletion_requests WHERE id='request'").first();
         await fulfillAccountDeletion(locals('operator'),'request',form({review_revision:row.review_revision,confirm:'DELETE'}),'https://criminiops.com');return Response.json({ok:true});
+      }
+      if(path==='/delete-race'){
+        const row=await db.prepare("SELECT review_revision FROM account_deletion_requests WHERE id='request'").first();
+        const racingDb={prepare:db.prepare.bind(db),async batch(statements){
+          await db.prepare("INSERT INTO privacy_record_holds(id,scope,business_id,reason_code,created_at,created_by) VALUES('late-workspace','workspace','b','legal',?,'operator')").bind(now).run();
+          return db.batch(statements);
+        }};
+        await fulfillAccountDeletion({...locals('operator'),DB:racingDb},'request',form({review_revision:row.review_revision,confirm:'DELETE'}),'https://criminiops.com');
+        return Response.json({ok:true});
       }
       if(path==='/read')return Response.json(await readEmployeeHrPacket(locals('owner'),request,'employee','packet'));
       if(path==='/media')return media({params:{key},locals:locals('owner'),request});
@@ -107,7 +117,10 @@ const runtime=new Miniflare({host:'127.0.0.1',port:0,cf:false,telemetry:{enabled
 const response=path=>runtime.dispatchFetch('https://fixture.example.invalid'+path);
 const json=async path=>{const r=await response(path);assert.equal(r.status,200);return r.json();};
 try{
-  await json('/setup');await json('/verify');const before=await json('/inspect');await json('/fail');
+  await json('/setup');await json('/verify');const before=await json('/inspect');
+  assert.equal((await json('/delete-race')).status,409);assert.deepEqual(await json('/inspect'),before);
+  assert.equal((await json('/delete')).status,409);assert.deepEqual(await json('/inspect'),before);await json('/release-workspace-hold');
+  await json('/fail');
   assert.equal((await json('/delete')).status,503);assert.deepEqual(await json('/inspect'),before);await json('/clear');
   assert.equal((await json('/delete')).ok,true);const after=await json('/inspect');
   assert.equal(after.users.find(u=>u.id==='employee').is_active,0);assert.ok(after.request.fulfilled_at);assert.equal(after.request.notice_status,'accepted');

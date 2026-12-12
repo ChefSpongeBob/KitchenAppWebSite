@@ -46,6 +46,55 @@ await check('submitted document correction preserves encrypted evidence and orig
   assert.equal(response.status, 200); assert.equal(await response.text(), 'original bytes');
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
 });
+await check('authorized employee and manager file reads are packet-scoped without storing file contents', async t => {
+  const media = t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  for (const actor of [t.employee, t.owner]) {
+    const response = await media.GET({ params: { key: t.oldKey }, locals: actor, request: t.readRequest });
+    assert.equal(response.status, 200);
+    const audit = t.sqlite.prepare(`SELECT * FROM employee_sensitive_record_audit
+      WHERE actor_user_id=? AND action='employee_onboarding_media_read'`).get(actor.userId);
+    assert.ok(audit);
+    assert.equal(audit.user_id, 'employee');
+    assert.deepEqual(JSON.parse(audit.metadata_json), {
+      keyType: 'employee_onboarding', packageId: 'packet', recordKind: 'item', recordId: 'item'
+    });
+    assert.ok(!audit.metadata_json.includes(t.oldKey));
+    assert.ok(!audit.metadata_json.includes('original bytes'));
+  }
+  const before = t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_audit').get().n;
+  assert.equal((await media.GET({ params: { key: t.oldKey }, locals: { ...t.owner, userId: 'manager' }, request: t.readRequest })).status, 403);
+  assert.equal((await media.GET({ params: { key: t.oldKey }, locals: { ...t.owner, userId: 'foreign', businessId: 'b' }, request: t.readRequest })).status, 404);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_audit').get().n, before);
+  t.objects.delete(t.oldKey);
+  assert.equal((await media.GET({ params: { key: t.oldKey }, locals: t.owner, request: t.readRequest })).status, 404);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_audit').get().n, before);
+});
+await check('sensitive file audit failure never returns the requested document', async t => {
+  const media = t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_sensitive_record_audit BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
+  for (const actor of [t.employee, t.owner]) {
+    const response = await media.GET({ params: { key: t.oldKey }, locals: actor, request: t.readRequest });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.ok(!(await response.text()).includes('original bytes'));
+  }
+});
+await check('employer I-9, retained copy and correction reads identify their actual packet record', async t => {
+  const media = t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  t.sqlite.exec("UPDATE employee_onboarding_items SET file_url=''");
+  t.insert('employee_i9_verifications', { id:'verification',business_id:'a',user_id:'employee',package_id:'packet',
+    completed_i9_file_url:t.oldUrl,created_at:now,updated_at:now });
+  const read = async (kind, id) => {
+    assert.equal((await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest})).status,200);
+    const row=t.sqlite.prepare("SELECT metadata_json FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read' ORDER BY rowid DESC LIMIT 1").get();
+    assert.deepEqual(JSON.parse(row.metadata_json), {keyType:'employee_onboarding',packageId:'packet',recordKind:kind,recordId:id});
+  };
+  await read('i9_verification','verification');
+  t.sqlite.exec("UPDATE employee_i9_verifications SET completed_i9_file_url=''");
+  t.insert('employee_i9_document_copies', {id:'copy',business_id:'a',user_id:'employee',verification_id:'verification',
+    file_url:t.oldUrl,file_name:'copy.pdf',uploaded_at:now,uploaded_by:'owner'});
+  await read('i9_document_copy','copy');
+});
 await check('an unsigned pending upload retains normal orphan cleanup without creating history', async t => {
   t.sqlite.exec("UPDATE employee_onboarding_items SET status='pending',submitted_at=NULL,signed_name=''");
   assert.equal((await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env)).success, true);
@@ -191,6 +240,15 @@ await check('packet activity is bounded and excludes other tenants, people and n
   const next = await t.records.readEmployeeHrPacket(t.owner, t.readRequest, 'employee', 'packet', undefined, 50);
   assert.equal(next.status, 200); assert.equal(next.activity.hasMore, false);
   assert.ok(result.activity.rows.every(row => !('metadata_json' in row) && !('ip_hash' in row)));
+});
+await check('a standalone I-9 read is not attributed to an unrelated packet', async t => {
+  for(const [id,metadata] of [['direct',{packageId:null,recordKind:'direct_i9',recordId:'direct-record'}],
+    ['packet-read',{packageId:'packet',recordKind:'item',recordId:'item'}]])
+    t.insert('employee_sensitive_record_audit',{id,business_id:'a',user_id:'employee',actor_user_id:'owner',
+      action:'employee_onboarding_media_read',metadata_json:JSON.stringify(metadata),created_at:now});
+  const result=await t.read();assert.equal(result.status,200);
+  assert.ok(result.activity.rows.some(row=>row.id==='packet-read'));
+  assert.ok(!result.activity.rows.some(row=>row.id==='direct'));
 });
 if (failures.length) process.exitCode = 1;
 else console.log('HR correction/history checks passed.');

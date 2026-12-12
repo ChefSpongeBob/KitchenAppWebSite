@@ -23,6 +23,7 @@ import {
 	updateEmployeeVerificationCheck,
 	updateUserBusinessPermissions,
 	updateUserCapabilityOverrides,
+	uploadCompletedI9,
 	verifyEmployeeI9
 } from '#lib/server/admin.ts';
 import { ensureDefaultBusinessPositions, loadBusinessPositions } from '#lib/server/business.ts';
@@ -269,6 +270,7 @@ export const actions: Actions = {
 	send_onboarding_package: ({ request, locals, url }) =>
 		sendEmployeeOnboardingPackage(request, locals, url.origin, locals.env),
 	verify_i9: ({ request, locals }) => verifyEmployeeI9(request, locals),
+	upload_completed_i9: ({ request, locals, params }) => uploadCompletedI9(request, locals, params.id),
 	approve_onboarding_packet: ({ request, locals }) =>
 		approveEmployeeOnboardingPackage(request, locals),
 	return_onboarding_packet: ({ request, locals }) =>

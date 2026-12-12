@@ -6569,6 +6569,49 @@ const i9FileSnapshotSql = `SELECT p.user_id, p.status, p.locked_at,
   LEFT JOIN employee_i9_verifications v ON v.business_id = p.business_id AND v.package_id = p.id
   WHERE p.id = ? AND p.business_id = ?`;
 
+export async function uploadCompletedI9(request: Request, locals: App.Locals, userId: string) {
+  const db = locals.DB;
+  if (!db) return fail(503, { error: 'Database not configured.' });
+  const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'i9', userId);
+  if (!authority) return fail(403, { error: 'Sensitive employee data access is required.' });
+  const employee = await db.prepare(onboardingEmployeeSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!employee) return fail(404, { error: 'Employee not found.' });
+  const file = (await request.formData()).get('file');
+  if (!(file instanceof File) || !file.size || file.size > 15 * 1024 * 1024 || !isPdfUpload(file)) {
+    return fail(400, { error: 'Upload the completed Form I-9 as a PDF no larger than 15MB.' });
+  }
+  const uploadError = await validateHrDocumentUpload(file, true);
+  if (uploadError) return fail(400, { error: uploadError });
+  if (!locals.MEDIA_BUCKET) return fail(503, { error: 'Document storage is not configured.' });
+
+  const staged: string[] = [], id = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
+  let outcome: 'saved' | 'changed' | 'unavailable' = 'unavailable';
+  try {
+    const uploaded = await uploadEmployeeOnboardingMedia(locals.MEDIA_BUCKET, businessId, userId, file, staged);
+    const fileName = normalizePlainTextInput(file.name, { maxLength: 180 }) || 'completed-i9.pdf';
+    outcome = await commitHrFileWrite(db, request, authority, {
+      action: 'employee_i9_direct_uploaded', targetUserId: userId,
+      metadata: { recordId: id, recordKind: 'direct_i9' },
+      condition: `(${onboardingEmployeeSql}) IS ?`, values: [businessId, userId, employee.proof],
+      writes: auditId => [db.prepare(`INSERT INTO employee_compliance_documents
+        (id, business_id, user_id, document_type, status, file_url, file_name, submitted_at, created_at, updated_at)
+        SELECT ?, ?, ?, 'i9_direct', 'stored', ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
+        .bind(id, businessId, userId, uploaded.url, fileName, now, now, now, auditId),
+      db.prepare(`INSERT INTO employee_sensitive_record_audit
+        (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
+        SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at
+        FROM account_audit_logs WHERE id = ?`).bind(crypto.randomUUID(), auditId)]
+    });
+  } catch {
+    logOperationalError({ event: 'hr_file_write_failed', businessId, metadata: { phase: 'upload', action: 'direct_i9' } });
+  }
+  if (outcome !== 'saved') await cleanUpOnboardingMedia(db, locals, businessId, staged);
+  if (outcome === 'changed') return fail(409, { error: 'The employee or your access changed. Refresh before uploading.' });
+  if (outcome !== 'saved') return fail(503, { error: 'The I-9 could not be saved. Please try again.' });
+  return { success: true, message: 'Completed I-9 saved.' };
+}
+
 export async function verifyEmployeeI9(request: Request, locals: App.Locals) {
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });

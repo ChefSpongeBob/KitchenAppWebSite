@@ -148,6 +148,9 @@
                 <input type="hidden" name="item_id" value={item.id} />
 
                 {#if item.item_type === 'document'}
+                  {#if item.form_key === 'federal_i9'}
+                    <p class="item-note">For the USCIS fillable I-9, print and hand-sign Section 1, then upload a scanned PDF. Your typed name here does not sign the form.</p>
+                  {/if}
                   <label class="upload-field">
                     <span>{item.file_url ? 'Replace completed document' : 'Upload completed document'}</span>
                     <input name="file" type="file" accept={item.form_key ? '.pdf,application/pdf' : '.pdf,.jpg,.jpeg,.png,.webp'} required={!item.file_url} />

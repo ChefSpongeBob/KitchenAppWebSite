@@ -96,6 +96,40 @@ await check('holds block every request for that account and require scoped revis
   await t.api.changeDeletionHold(t.locals('operator'),'request',t.form({review_revision:row.review_revision,hold_id:hold.id,hold_revision:hold.revision}));
   row=t.sqlite.prepare('SELECT * FROM account_deletion_requests').get();await t.fulfill(row);assert.ok(t.sqlite.prepare('SELECT released_at FROM privacy_record_holds').get().released_at);
 });
+await check('a hold in another associated restaurant blocks global deletion, including inactive membership',async t=>{
+  const row=await t.verify(),before=t.preserved();
+  t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='b' AND user_id='employee'");
+  t.insert('privacy_record_holds',{id:'other-hold',scope:'workspace',business_id:'b',reason_code:'legal',created_at:now,created_by:'operator'});
+  const plan=await t.api.deletionPlan(t.db,row);assert.equal(plan.canFulfill,false);assert.ok(plan.holds.some(hold=>hold.id==='other-hold'));
+  await denied(()=>t.fulfill(row));assert.deepEqual(t.preserved(),before);
+  assert.equal(t.sqlite.prepare("SELECT is_active FROM users WHERE id='employee'").get().is_active,1);
+  t.sqlite.exec("UPDATE privacy_record_holds SET released_at=unixepoch() WHERE id='other-hold'");
+  assert.equal((await t.api.deletionPlan(t.db,row)).canFulfill,true);await t.fulfill(row);
+});
+await check('retained HR records associate a hold even without a remaining membership',async t=>{
+  const row=await t.verify();t.sqlite.exec("DELETE FROM business_users WHERE business_id='b' AND user_id='employee'");
+  t.insert('privacy_record_holds',{id:'records-hold',scope:'workspace',business_id:'b',reason_code:'legal',created_at:now,created_by:'operator'});
+  assert.equal((await t.api.deletionPlan(t.db,row)).canFulfill,false);await denied(()=>t.fulfill(row));
+  assert.equal(t.sqlite.prepare("SELECT real_name FROM employee_profiles WHERE business_id='b' AND user_id='employee'").get().real_name,'Other Restaurant Employee');
+});
+await check('a directly uploaded HR record associates its restaurant hold without membership or profile',async t=>{
+  const row=await t.verify();t.sqlite.exec("DELETE FROM business_users WHERE business_id='b' AND user_id='employee';DELETE FROM employee_profiles WHERE business_id='b' AND user_id='employee'");
+  t.insert('employee_compliance_documents',{id:'direct-i9',business_id:'b',user_id:'employee',document_type:'i9_direct',status:'stored',created_at:now,updated_at:now});
+  t.insert('privacy_record_holds',{id:'document-hold',scope:'workspace',business_id:'b',reason_code:'legal',created_at:now,created_by:'operator'});
+  assert.equal((await t.api.deletionPlan(t.db,row)).canFulfill,false);await denied(()=>t.fulfill(row));
+  assert.ok(t.sqlite.prepare("SELECT id FROM employee_compliance_documents WHERE id='direct-i9'").get());
+});
+await check('a hold for an unrelated restaurant does not block global deletion',async t=>{
+  const row=await t.verify();t.insert('businesses',{id:'unrelated',name:'Unrelated',slug:'unrelated',created_at:now,updated_at:now});
+  t.insert('privacy_record_holds',{id:'unrelated-hold',scope:'workspace',business_id:'unrelated',reason_code:'legal',created_at:now,created_by:'operator'});
+  assert.equal((await t.api.deletionPlan(t.db,row)).canFulfill,true);await t.fulfill(row);
+});
+await check('a restaurant hold created after deletion review wins at the atomic commit',async t=>{
+  const row=await t.verify(),before=t.preserved(),batch=t.db.batch;
+  t.db.batch=async statements=>{t.sqlite.exec("INSERT INTO privacy_record_holds(id,scope,business_id,reason_code,created_at,created_by) VALUES('late-workspace','workspace','b','legal',1,'operator')");return batch(statements);};
+  await denied(()=>t.fulfill(row));assert.deepEqual(t.preserved(),before);
+  assert.equal(t.sqlite.prepare("SELECT is_active FROM users WHERE id='employee'").get().is_active,1);
+});
 await check('workspace deletion stays blocked with no retention policy and does not touch D1 or R2 records',async t=>{
   const row=await t.verify('owner','workspace'),before=t.preserved();const plan=await t.api.deletionPlan(t.db,row);assert.equal(plan.canFulfill,false);
   await denied(()=>t.fulfill(row));assert.deepEqual(t.preserved(),before);assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM businesses').get().n,2);

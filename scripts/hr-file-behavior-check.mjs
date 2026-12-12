@@ -241,4 +241,53 @@ await check('template and employer verification reject spoofed PDF bytes without
   assert.equal(t.sqlite.prepare('SELECT status FROM employee_i9_verifications').get().status,'pending');
   assert.equal(t.objects.size,3);assert.equal(t.deleted.length,0);
 },{retainCopies:1});
+await check('authorized completed I-9 uploads need no packet and preserve earlier versions', async t => {
+  t.insert('users',{id:'direct',email:'direct@example.invalid',email_normalized:'direct@example.invalid',created_at:now,updated_at:now});
+  t.insert('business_users',{business_id:'a',user_id:'direct',role:'staff',permission_template:'staff',created_at:now,updated_at:now});
+  const upload=()=>t.request({}, {file:pdf('completed-i9.pdf')});
+  assert.equal((await t.admin.uploadCompletedI9(upload(),t.locals,'direct')).success,true);
+  assert.equal((await t.admin.uploadCompletedI9(upload(),t.locals,'direct')).success,true);
+  const records=t.sqlite.prepare("SELECT * FROM employee_compliance_documents WHERE business_id='a' AND user_id='direct' ORDER BY rowid").all();
+  assert.equal(records.length,2);assert.notEqual(records[0].file_url,records[1].file_url);
+  assert.ok(records.every(row=>row.document_type==='i9_direct' && row.status==='stored' && row.onboarding_item_id===null));
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_onboarding_packages WHERE user_id='direct'").get().n,0);
+  assert.ok(records.every(row=>t.objects.has(row.file_url.replace('/api/documents/media/',''))));
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_direct_uploaded'").get().n,2);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_direct_uploaded'").get().n,2);
+});
+await check('direct I-9 uploads reject spoofed PDFs and foreign or unauthorized people', async t => {
+  const fake=new File(['not a PDF'],'fake.pdf',{type:'application/pdf'});
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:fake}),t.locals,'employee')).status,400);
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'foreign')).status,404);
+  t.locals.userId='manager';t.locals.businessRole='manager';t.locals.businessPermissionTemplate='general_manager';
+  t.insert('employee_role_permissions',{business_id:'a',user_id:'manager',permission_key:'view_sensitive_employee_data',is_enabled:0,updated_at:now});
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,403);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+  assert.equal(t.objects.size,3);
+});
+await check('direct I-9 upload rolls back both audits and staged file on a late database failure', async t => {
+  t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_sensitive_record_audit BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,503);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n,0);assert.equal(t.objects.size,3);
+});
+await check('direct I-9 upload rejects an actor revoked during upload without changing records', async t => {
+  const put=t.bucket.put;t.bucket.put=async key=>{await put(key);t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='owner'");};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n,0);assert.equal(t.objects.size,3);
+});
+await check('direct I-9 recovers a lost committed response without removing the saved file', async t => {
+  const batch=t.db.batch;t.db.batch=async statements=>{const result=await batch(statements);throw Error('isolated lost response');};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).success,true);
+  const row=t.sqlite.prepare("SELECT file_url FROM employee_compliance_documents WHERE document_type='i9_direct'").get();
+  assert.ok(row);assert.ok(t.objects.has(row.file_url.replace('/api/documents/media/','')));
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_direct_uploaded'").get().n,1);
+});
+await check('direct I-9 cleans a staged object after a lost R2 put response', async t => {
+  const put=t.bucket.put;t.bucket.put=async key=>{await put(key);throw Error('isolated lost put response');};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,503);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+  assert.equal(t.objects.size,3);
+});
 if (failures.length) { console.error(failures.length + ' HR file checks failed'); process.exitCode = 1; }

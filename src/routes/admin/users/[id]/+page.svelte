@@ -936,10 +936,19 @@
 					</div>
 					<span>{data.hrPos.complianceDocuments.length}</span>
 				</header>
+				{#if data.canReviewOnboarding && data.canReadSensitiveProfile}
+					<details>
+						<summary>Upload completed I-9</summary>
+						<form method="POST" action="?/upload_completed_i9" enctype="multipart/form-data" use:enhance={withFeedback} class="line-form">
+							<label><span>Completed Form I-9 (PDF)</span><input name="file" type="file" accept=".pdf,application/pdf" required /></label>
+							<button type="submit">Save I-9</button>
+						</form>
+					</details>
+				{/if}
 				<div class="record-list">
 					{#each data.hrPos.complianceDocuments as document}<div class="record-row">
 							<div>
-								<strong>{formatStatus(document.document_type)}</strong><span
+								<strong>{document.document_type === 'i9_direct' ? 'Form I-9' : formatStatus(document.document_type)}</strong><span
 									>{formatStatus(document.status)} | {formatDateTime(
 										document.reviewed_at ?? document.submitted_at
 									)}</span

@@ -294,6 +294,21 @@ expect('src/routes/admin/users/[id]/+page.server.ts', 'employee profiles load on
   !source.includes('save_profile')
 );
 
+expect('src/routes/onboarding/+page.svelte', 'official fillable I-9 paper signature guidance is distinguished from the typed upload name', (source) =>
+  source.includes("item.form_key === 'federal_i9'") &&
+  source.includes('print and hand-sign Section 1') &&
+  source.includes('Your typed name here does not sign the form.')
+);
+
+expect('src/routes/admin/users/[id]/+page.svelte', 'direct completed I-9 upload is in the employee employment-records area', (source) =>
+  source.includes('Upload completed I-9') && source.includes('?/upload_completed_i9') &&
+  source.includes('data.canReviewOnboarding && data.canReadSensitiveProfile') && source.includes("document.document_type === 'i9_direct'")
+);
+
+expect('src/routes/admin/users/[id]/+page.server.ts', 'direct completed I-9 upload is bound to the employee route', (source) =>
+  source.includes('upload_completed_i9: ({ request, locals, params }) => uploadCompletedI9(request, locals, params.id)')
+);
+
 expect('src/routes/onboarding/+page.server.ts', 'employees submit tenant-scoped packets from the dedicated onboarding route', (source) =>
   source.includes('loadEmployeeOnboarding') &&
   source.includes('submitEmployeeOnboardingItem') &&

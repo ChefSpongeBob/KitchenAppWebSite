@@ -5,6 +5,14 @@ import { canAccessEmployeeSensitiveData, writeSensitiveRecordAudit } from '#lib/
 import { documentFeatureKey } from '#lib/features/appFeatures.ts';
 import { featureAccessForLocals } from '#lib/server/featureAccess.ts';
 
+type OnboardingMediaRecord = {
+  user_id: string;
+  business_id: string;
+  package_id: string | null;
+  record_id: string;
+  record_kind: string;
+};
+
 function decodeMediaKey(value: string) {
   try {
     return value
@@ -54,6 +62,7 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     .join('/');
   const fileUrl = `/api/documents/media/${encodedKey}`;
   const businessMediaPrefix = `businesses/${locals.businessId}/`;
+  let onboardingRecord: OnboardingMediaRecord | null = null;
 
   if (key.includes('/employee-onboarding/')) {
     if (key.startsWith('businesses/') && !key.startsWith(businessMediaPrefix)) {
@@ -62,7 +71,7 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     let record = await locals.DB
       .prepare(
         `
-        SELECT user_id, business_id
+        SELECT user_id, business_id, package_id, id AS record_id, 'item' AS record_kind
         FROM employee_onboarding_items
         WHERE (file_url = ? OR source_file_url = ?)
           AND business_id = ?
@@ -71,29 +80,35 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
         `
       )
       .bind(fileUrl, fileUrl, locals.businessId, locals.userId)
-      .first<{ user_id: string; business_id: string }>();
+      .first<OnboardingMediaRecord>();
 
     if (!record) {
       record = await locals.DB
         .prepare(
           `
-          SELECT user_id, business_id FROM (
-          SELECT user_id, business_id
+          SELECT user_id, business_id, package_id, record_id, record_kind FROM (
+          SELECT user_id, business_id, package_id, id AS record_id, 'i9_verification' AS record_kind
           FROM employee_i9_verifications
           WHERE completed_i9_file_url = ? AND business_id = ?
           UNION ALL
-          SELECT user_id, business_id
-          FROM employee_i9_document_copies
-          WHERE file_url = ? AND business_id = ?
+          SELECT c.user_id, c.business_id, v.package_id, c.id, 'i9_document_copy'
+          FROM employee_i9_document_copies c
+          JOIN employee_i9_verifications v ON v.id = c.verification_id
+            AND v.business_id = c.business_id AND v.user_id = c.user_id
+          WHERE c.file_url = ? AND c.business_id = ?
           UNION ALL
-          SELECT user_id, business_id FROM employee_onboarding_revisions
+          SELECT user_id, business_id, package_id, id, 'revision' FROM employee_onboarding_revisions
           WHERE (file_url = ? OR source_file_url = ?) AND business_id = ?
+          UNION ALL
+          SELECT user_id, business_id, NULL, id, 'direct_i9' FROM employee_compliance_documents
+          WHERE file_url = ? AND business_id = ? AND document_type = 'i9_direct' AND onboarding_item_id IS NULL
           ) ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END
           LIMIT 1
           `
         )
-        .bind(fileUrl, locals.businessId, fileUrl, locals.businessId, fileUrl, fileUrl, locals.businessId, locals.userId)
-        .first<{ user_id: string; business_id: string }>();
+        .bind(fileUrl, locals.businessId, fileUrl, locals.businessId, fileUrl, fileUrl, locals.businessId,
+          fileUrl, locals.businessId, locals.userId)
+        .first<OnboardingMediaRecord>();
     }
 
     const canReadEmployeeOnboardingMedia =
@@ -121,16 +136,7 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
       return new Response('Forbidden.', { status: 403 });
     }
 
-    if (record && record.user_id !== locals.userId) {
-      await writeSensitiveRecordAudit(locals.DB, {
-        businessId: locals.businessId,
-        userId: record.user_id,
-        actorUserId: locals.userId,
-        action: 'employee_onboarding_media_read',
-        request,
-        metadata: { keyType: 'employee_onboarding' }
-      });
-    }
+    onboardingRecord = record;
 
     if (!record) {
       const templateRecord = await locals.DB
@@ -255,6 +261,24 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
       status: 404
     });
     return new Response('Not found.', { status: 404 });
+  }
+
+  if (onboardingRecord) {
+    try {
+      await writeSensitiveRecordAudit(locals.DB, {
+        businessId: locals.businessId,
+        userId: onboardingRecord.user_id,
+        actorUserId: locals.userId,
+        action: 'employee_onboarding_media_read',
+        request,
+        metadata: { keyType: 'employee_onboarding', packageId: onboardingRecord.package_id,
+          recordKind: onboardingRecord.record_kind, recordId: onboardingRecord.record_id }
+      });
+    } catch {
+      logOperationalEvent({ level: 'error', event: 'document_media_audit_failed', request,
+        businessId: locals.businessId, userId: locals.userId, status: 503 });
+      return new Response('Document temporarily unavailable.', { status: 503, headers: { 'cache-control': 'private, no-store' } });
+    }
   }
 
   const headers = new Headers();

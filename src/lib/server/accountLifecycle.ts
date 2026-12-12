@@ -22,6 +22,15 @@ const accountProofSql = `SELECT json_array(id, email, email_normalized, password
   COALESCE(is_active, 1), updated_at, deleted_at) FROM users WHERE id = ?`;
 const receiptGuard = 'EXISTS (SELECT 1 FROM platform_staff_audit WHERE id = ?)';
 const selfGuard = 'EXISTS (SELECT 1 FROM account_audit_logs WHERE id = ?)';
+// Inactive memberships and retained HR records remain associated with the held restaurant.
+const heldRestaurantAssociationSql = `(
+  EXISTS (SELECT 1 FROM business_users bu WHERE bu.business_id = h.business_id AND bu.user_id = ?)
+  OR EXISTS (SELECT 1 FROM employee_profiles p WHERE p.business_id = h.business_id AND p.user_id = ?)
+  OR EXISTS (SELECT 1 FROM employee_onboarding_packages p WHERE p.business_id = h.business_id AND p.user_id = ?)
+  OR EXISTS (SELECT 1 FROM employee_sensitive_record_vault v WHERE v.business_id = h.business_id AND v.user_id = ?)
+  OR EXISTS (SELECT 1 FROM employee_compliance_documents d WHERE d.business_id = h.business_id AND d.user_id = ?)
+)`;
+const heldRestaurantUserBindings = (userId: string | null) => [userId, userId, userId, userId, userId];
 type Actor = { db: DB; userId: string; sessionId: string; now: number; email: string; proof: string };
 
 export async function lifecycleActor(locals: App.Locals, request?: Request, password?: FormDataEntryValue | null): Promise<Actor> {
@@ -138,9 +147,11 @@ export async function deletionPlan(db: DB, row: DeletionState) {
   if (state?.ownerships && row.request_scope === 'user') blockers.push('Transfer restaurant ownership before deleting this account.');
   if (state?.staff) blockers.push('Remove Crimini Staff access through the separate Staff security process first.');
   if (row.status === 'closed') blockers.push('This review is closed.');
-  const holds = (await db.prepare(`SELECT id, scope, reason_code, created_at, revision FROM privacy_record_holds
-    WHERE released_at IS NULL AND ((scope = 'user' AND user_id = ?) OR (scope = 'workspace' AND business_id = ?))
-    ORDER BY created_at, id LIMIT 51`).bind(userId, row.verified_business_id).all<{
+  const holds = (await db.prepare(`SELECT id, scope, reason_code, created_at, revision FROM privacy_record_holds h
+    WHERE h.released_at IS NULL AND ((h.scope = 'user' AND h.user_id = ?) OR (h.scope = 'workspace' AND
+      (h.business_id = ? OR (? = 'user' AND ${heldRestaurantAssociationSql}))))
+    ORDER BY created_at, id LIMIT 51`).bind(userId, row.verified_business_id, row.request_scope,
+      ...heldRestaurantUserBindings(userId)).all<{
       id: string; scope: string; reason_code: string; created_at: number; revision: number }>() ).results;
   if (holds.length) blockers.push('An active hold prevents fulfillment.');
   return { blockers, canFulfill: blockers.length === 0 && row.request_scope === 'user', fulfilled: false, holds: holds.slice(0, 50) };
@@ -202,9 +213,11 @@ export async function fulfillAccountDeletion(locals: App.Locals, id: string, inp
         AND request_scope = 'user' AND status != 'closed' AND fulfilled_at IS NULL)
       AND (${accountProofSql}) IS ? AND NOT EXISTS (SELECT 1 FROM business_users WHERE user_id = ? AND role = 'owner')
       AND NOT EXISTS (SELECT 1 FROM platform_staff_members WHERE user_id = ? AND is_active = 1)
-      AND NOT EXISTS (SELECT 1 FROM privacy_record_holds WHERE user_id = ? AND released_at IS NULL)`)
+      AND NOT EXISTS (SELECT 1 FROM privacy_record_holds WHERE user_id = ? AND released_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM privacy_record_holds h WHERE h.scope = 'workspace'
+        AND h.released_at IS NULL AND ${heldRestaurantAssociationSql})`)
       .bind(audit, staff.userId, `Request ${id}`, now, ...values, id, revision, userId, await sha256Hex(account.proof),
-        now - DAY, DAY, userId, account.proof, userId, userId, userId),
+        now - DAY, DAY, userId, account.proof, userId, userId, userId, ...heldRestaurantUserBindings(userId)),
     db.prepare(`UPDATE users SET email = ?, email_normalized = ?, password_hash = NULL, display_name = '',
       is_active = 0, email_verified_at = NULL, deleted_at = ?, updated_at = ? WHERE id = ? AND ${receiptGuard}`)
       .bind('', retiredIdentity, now, now, userId, audit),

@@ -34,6 +34,9 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     }
     if(path==='/fail'){await db.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_onboarding_revisions BEGIN SELECT RAISE(ABORT,'isolated failure');END");return Response.json({ok:true});}
     if(path==='/clear'){await db.exec('DROP TRIGGER fixture_failure');return Response.json({ok:true});}
+    if(path==='/auditfail'){await db.exec("CREATE TRIGGER fixture_audit_failure BEFORE INSERT ON employee_sensitive_record_audit BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");return Response.json({ok:true});}
+    if(path==='/auditclear'){await db.exec('DROP TRIGGER fixture_audit_failure');return Response.json({ok:true});}
+    if(path==='/media-audits')return Response.json((await db.prepare("SELECT actor_user_id,user_id,metadata_json FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read' ORDER BY rowid").all()).results);
     if(path==='/revoke'){await db.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return Response.json({ok:true});}
     const actor=url.searchParams.get('actor')||'owner';
     const locals={DB:db,env,MEDIA_BUCKET:bindings.DOC_MEDIA,userId:actor,businessId:actor==='foreign'?'b':'a',businessRole:actor==='employee'?'staff':'owner',businessPermissionTemplate:actor==='employee'?'staff':'owner'};
@@ -77,7 +80,20 @@ try {
   const read = await json('/read'); assert.equal(read.status, 200); assert.equal(read.selected.snapshot.record.signed_name, 'Original signer');
   assert.equal(read.packet.items[0].signed_name, 'Corrected signer');
   const file = await response('/media'); assert.equal(file.status, 200); assert.ok((await file.text()).startsWith('%PDF-'));
+  const employeeFile = await response('/media?actor=employee'); assert.equal(employeeFile.status, 200); assert.ok((await employeeFile.text()).startsWith('%PDF-'));
+  const mediaAudits = await json('/media-audits'); assert.equal(mediaAudits.length, 2);
+  for (const [index, actor] of ['owner','employee'].entries()) {
+    const audit=mediaAudits[index], metadata=JSON.parse(audit.metadata_json);
+    assert.equal(audit.actor_user_id, actor); assert.equal(audit.user_id, 'employee');
+    assert.equal(metadata.packageId, 'packet'); assert.equal(metadata.recordKind, 'revision'); assert.ok(metadata.recordId);
+    assert.ok(!audit.metadata_json.includes('original.pdf'));
+  }
   assert.equal((await response('/media?actor=foreign')).status, 404);
+  assert.deepEqual(await json('/media-audits'),mediaAudits);
+  await json('/auditfail');
+  const unavailable=await response('/media?actor=employee'); assert.equal(unavailable.status,503);
+  assert.equal(unavailable.headers.get('cache-control'),'private, no-store'); assert.ok(!(await unavailable.text()).includes('%PDF-'));
+  await json('/auditclear'); assert.deepEqual(await json('/media-audits'),mediaAudits);
   const exported = await response('/summary'); assert.equal(exported.status, 200); assert.equal(exported.headers.get('cache-control'), 'private, no-store');
   assert.ok((await exported.text()).includes('businesses/a/employee-onboarding/employee/original.pdf'));
   assert.equal((await response('/summary?actor=foreign')).status, 404);
