@@ -206,7 +206,7 @@
 		},
 		{
 			q: 'What onboarding packet items are included?',
-			a: 'The base packet includes personal information, emergency contact, payroll setup, I-9, W-4, state withholding when available, handbook acknowledgement, and policy acknowledgement.'
+			a: 'The base packet covers personal information, emergency contact, payroll setup, and W-4. Employers can add state forms and policies, and upload a completed I-9 separately.'
 		},
 		{
 			q: 'Can we launch before sensors are connected?',

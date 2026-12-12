@@ -1,7 +1,8 @@
 import type { RequestHandler } from './$types';
 import { logOperationalEvent } from '#lib/server/observability.ts';
 import { hasBusinessCapability } from '#lib/server/permissions.ts';
-import { canAccessEmployeeSensitiveData, writeSensitiveRecordAudit } from '#lib/server/sensitive.ts';
+import { canAccessEmployeeSensitiveData } from '#lib/server/sensitive.ts';
+import { confirmHrMediaRead, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
 import { documentFeatureKey } from '#lib/features/appFeatures.ts';
 import { featureAccessForLocals } from '#lib/server/featureAccess.ts';
 
@@ -12,6 +13,29 @@ type OnboardingMediaRecord = {
   record_id: string;
   record_kind: string;
 };
+
+function onboardingReference(record: OnboardingMediaRecord, fileUrl: string) {
+  const values = [record.record_id, record.business_id, record.user_id, record.package_id];
+  switch (record.record_kind) {
+    case 'item':
+      return { condition: `EXISTS (SELECT 1 FROM employee_onboarding_items WHERE id = ? AND business_id = ?
+        AND user_id = ? AND package_id IS ? AND (file_url = ? OR source_file_url = ?))`, values: [...values, fileUrl, fileUrl] };
+    case 'i9_verification':
+      return { condition: `EXISTS (SELECT 1 FROM employee_i9_verifications WHERE id = ? AND business_id = ?
+        AND user_id = ? AND package_id IS ? AND completed_i9_file_url = ?)`, values: [...values, fileUrl] };
+    case 'i9_document_copy':
+      return { condition: `EXISTS (SELECT 1 FROM employee_i9_document_copies c JOIN employee_i9_verifications v
+        ON v.id = c.verification_id AND v.business_id = c.business_id AND v.user_id = c.user_id
+        WHERE c.id = ? AND c.business_id = ? AND c.user_id = ? AND v.package_id IS ? AND c.file_url = ?)`, values: [...values, fileUrl] };
+    case 'revision':
+      return { condition: `EXISTS (SELECT 1 FROM employee_onboarding_revisions WHERE id = ? AND business_id = ?
+        AND user_id = ? AND package_id IS ? AND (file_url = ? OR source_file_url = ?))`, values: [...values, fileUrl, fileUrl] };
+    case 'direct_i9':
+      return { condition: `EXISTS (SELECT 1 FROM employee_compliance_documents WHERE id = ? AND business_id = ?
+        AND user_id = ? AND ? IS NULL AND file_url = ? AND document_type = 'i9_direct' AND onboarding_item_id IS NULL)`, values: [...values, fileUrl] };
+    default: return null;
+  }
+}
 
 function decodeMediaKey(value: string) {
   try {
@@ -62,7 +86,8 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     .join('/');
   const fileUrl = `/api/documents/media/${encodedKey}`;
   const businessMediaPrefix = `businesses/${locals.businessId}/`;
-  let onboardingRecord: OnboardingMediaRecord | null = null;
+  let onboardingAccess: { authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>;
+    record: OnboardingMediaRecord | null; condition: string; values: (string | null)[] } | null = null;
 
   if (key.includes('/employee-onboarding/')) {
     if (key.startsWith('businesses/') && !key.startsWith(businessMediaPrefix)) {
@@ -136,9 +161,12 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
       return new Response('Forbidden.', { status: 403 });
     }
 
-    onboardingRecord = record;
-
-    if (!record) {
+    if (record) {
+      const authority = await readHrFileAuthority(locals.DB, locals.businessId, locals.userId, 'media', record.user_id);
+      const reference = onboardingReference(record, fileUrl);
+      if (!authority || !reference) return new Response('Forbidden.', { status: 403, headers: { 'cache-control': 'private, no-store' } });
+      onboardingAccess = { authority, record, ...reference };
+    } else {
       const templateRecord = await locals.DB
         .prepare(
           `
@@ -172,6 +200,11 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
         });
         return new Response('Not found.', { status: 404 });
       }
+      const authority = await readHrFileAuthority(locals.DB, locals.businessId, locals.userId, 'media_template');
+      if (!authority) return new Response('Not found.', { status: 404, headers: { 'cache-control': 'private, no-store' } });
+      onboardingAccess = { authority, record: null,
+        condition: `EXISTS (SELECT 1 FROM employee_onboarding_template_items WHERE id = ? AND business_id = ?
+          AND source_file_url = ? AND COALESCE(is_active, 1) = 1)`, values: [templateRecord.id, locals.businessId, fileUrl] };
     }
   } else {
     if (key.startsWith('businesses/') && !key.startsWith(businessMediaPrefix)) {
@@ -206,50 +239,37 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     }
 
     if (!documentRecords.results?.length) {
-      const templateRecord = await locals.DB
+      const brandingRecord = await locals.DB
         .prepare(
           `
           SELECT id
-          FROM employee_onboarding_template_items
-          WHERE source_file_url = ?
-            AND business_id = ?
-            AND COALESCE(is_active, 1) = 1
+          FROM businesses
+          WHERE id = ?
+            AND sidebar_logo_url = ?
           LIMIT 1
           `
         )
-        .bind(fileUrl, locals.businessId)
+        .bind(locals.businessId, fileUrl)
         .first<{ id: string }>();
 
-      if (!templateRecord) {
-        const brandingRecord = await locals.DB
-          .prepare(
-            `
-            SELECT id
-            FROM businesses
-            WHERE id = ?
-              AND sidebar_logo_url = ?
-            LIMIT 1
-            `
-          )
-          .bind(locals.businessId, fileUrl)
-          .first<{ id: string }>();
-
-        if (!brandingRecord) {
-          logOperationalEvent({
-            level: 'warn',
-            event: 'document_media_not_found',
-            request,
-            businessId: locals.businessId,
-            userId: locals.userId,
-            status: 404,
-            metadata: { reason: 'record_missing' }
-          });
-          return new Response('Not found.', { status: 404 });
-        }
+      if (!brandingRecord) {
+        logOperationalEvent({
+          level: 'warn',
+          event: 'document_media_not_found',
+          request,
+          businessId: locals.businessId,
+          userId: locals.userId,
+          status: 404,
+          metadata: { reason: 'record_missing' }
+        });
+        return new Response('Not found.', { status: 404 });
       }
     }
   }
 
+  if (onboardingAccess && !locals.sessionId) {
+    return new Response('Unauthorized.', { status: 401, headers: { 'cache-control': 'private, no-store' } });
+  }
   const object = await bucket.get(key);
   if (!object) {
     logOperationalEvent({
@@ -263,18 +283,16 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     return new Response('Not found.', { status: 404 });
   }
 
-  if (onboardingRecord) {
-    try {
-      await writeSensitiveRecordAudit(locals.DB, {
-        businessId: locals.businessId,
-        userId: onboardingRecord.user_id,
-        actorUserId: locals.userId,
-        action: 'employee_onboarding_media_read',
-        request,
-        metadata: { keyType: 'employee_onboarding', packageId: onboardingRecord.package_id,
-          recordKind: onboardingRecord.record_kind, recordId: onboardingRecord.record_id }
-      });
-    } catch {
+  if (onboardingAccess) {
+    const record = onboardingAccess.record;
+    const outcome = await confirmHrMediaRead(locals.DB, request, onboardingAccess.authority, {
+      sessionId: locals.sessionId!, targetUserId: record?.user_id, condition: onboardingAccess.condition,
+      values: onboardingAccess.values, metadata: record ? { keyType: 'employee_onboarding', packageId: record.package_id,
+        recordKind: record.record_kind, recordId: record.record_id } : undefined
+    });
+    if (outcome !== 'saved') {
+      if (outcome === 'changed') return new Response('Access or document changed. Refresh and try again.',
+        { status: 409, headers: { 'cache-control': 'private, no-store' } });
       logOperationalEvent({ level: 'error', event: 'document_media_audit_failed', request,
         businessId: locals.businessId, userId: locals.userId, status: 503 });
       return new Response('Document temporarily unavailable.', { status: 503, headers: { 'cache-control': 'private, no-store' } });

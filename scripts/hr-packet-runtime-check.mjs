@@ -29,6 +29,7 @@ const { outputFiles } = await build({
         for(const id of ['a','b']) statements.push(db.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
         for(const [id,business,role] of [['employee','a','staff'],['owner','a','owner'],['manager','a','manager'],['foreign','b','owner']]) {
           statements.push(db.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
+          statements.push(db.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-fixture',now,now,now+3600));
           statements.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
         }
         statements.push(db.prepare("INSERT INTO employee_onboarding_packages(id,business_id,user_id,status,sent_at,updated_at,version) VALUES('packet','a','employee','in_progress',?,?,2)").bind(now,now));
@@ -55,7 +56,7 @@ const { outputFiles } = await build({
       const actor=url.searchParams.get('actor')||'employee', businessId=actor==='foreign'?'b':'a';
       const env={...bindings,SENSITIVE_DATA_KEY:'isolated-hr-runtime-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture'};
       const bucket={async put(...args){const result=await bindings.DOC_MEDIA.put(...args);if(pauseNext){pauseNext=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('Isolated upload pause timed out');}return result;},delete:keys=>bindings.DOC_MEDIA.delete(keys)};
-      const locals={DB:db,env,MEDIA_BUCKET:bucket,businessId,userId:actor,businessRole:actor==='employee'?'staff':'owner',businessPermissionTemplate:'owner'};
+      const locals={DB:db,env,MEDIA_BUCKET:bucket,businessId,userId:actor,sessionId:actor+'-session',businessRole:actor==='employee'?'staff':'owner',businessPermissionTemplate:'owner'};
       if(path==='/submit') {
         const form=new FormData();
         form.set('item_id','document');form.set('signed_name','Example Employee');form.set('official_form_confirmed','1');

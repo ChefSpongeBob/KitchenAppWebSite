@@ -173,7 +173,6 @@
 			items: EmployeeOnboardingItem[];
 			i9Verification: EmployeeI9Verification | null;
 		};
-		hrSettings: { retain_i9_document_copies: number; everify_participant: number };
 		hrPos: {
 			pos: EmployeePosPermissions;
 			certifications: EmployeeCertification[];
@@ -282,7 +281,6 @@
 	$: onboardingSubmittedCount = data.onboarding.items.filter((item) =>
 		['submitted', 'approved'].includes(item.status)
 	).length;
-	$: i9Item = data.onboarding.items.find((item) => item.form_key === 'federal_i9');
 </script>
 
 <Layout>
@@ -684,96 +682,6 @@
 							</article>
 						{/each}
 					</div>
-					{#if data.onboarding.package.status === 'submitted' && i9Item && data.canReadSensitiveProfile}
-						<details
-							class="i9-verification"
-							open={data.onboarding.i9Verification?.status !== 'verified'}
-						>
-							<summary
-								><strong>Physical I-9 verification</strong><span
-									>{data.onboarding.i9Verification?.status === 'verified'
-										? 'Verified'
-										: 'Required'}</span
-								></summary
-							>
-							{#if data.onboarding.i9Verification?.status === 'verified'}
-								<div class="verification-record">
-									<span
-										>{data.onboarding.i9Verification.document_selection === 'list_a'
-											? 'List A'
-											: 'List B + List C'}</span
-									>
-									<span>Examined {data.onboarding.i9Verification.examined_at}</span>
-									<span
-										>{data.onboarding.i9Verification.verifier_name}, {data.onboarding.i9Verification
-											.verifier_title}</span
-									>
-									<a href={data.onboarding.i9Verification.completed_i9_file_url} target="_blank"
-										>Completed Form I-9</a
-									>
-								</div>
-							{:else}
-								<form
-									method="POST"
-									action="?/verify_i9"
-									enctype="multipart/form-data"
-									use:enhance={withFeedback}
-									class="packet-form"
-								>
-									<input type="hidden" name="package_id" value={data.onboarding.package.id} />
-									<label
-										><span>Documents presented</span><select name="document_selection" required
-											><option value="">Select</option><option value="list_a"
-												>One List A document</option
-											><option value="list_b_and_c">One List B and one List C document</option
-											></select
-										></label
-									>
-									<label
-										><span>Employee first day</span><input
-											name="employee_first_day"
-											type="date"
-											required
-										/></label
-									>
-									<label
-										><span>Physical examination date</span><input
-											name="examined_at"
-											type="date"
-											required
-										/></label
-									>
-									<label
-										><span>Authorized verifier</span><input name="verifier_name" required /></label
-									>
-									<label><span>Verifier title</span><input name="verifier_title" required /></label>
-									<label class="wide"
-										><span>Completed Form I-9 with Section 2</span><input
-											name="completed_i9"
-											type="file"
-											accept=".pdf,application/pdf"
-											required
-										/></label
-									>
-									{#if data.hrSettings.retain_i9_document_copies === 1 || data.hrSettings.everify_participant === 1}<label
-											class="wide"
-											><span>Retained document copies</span><input
-												name="document_copies"
-												type="file"
-												accept=".pdf,.jpg,.jpeg,.png,.webp"
-												multiple
-											/></label
-										>{/if}
-									<label class="check-row wide"
-										><input type="checkbox" name="attested" value="1" required /><span
-											>I physically examined the original documents and completed Section 2.</span
-										></label
-									>
-									<button type="submit">Record Verification</button>
-								</form>
-							{/if}
-						</details>
-					{/if}
 					{#if data.onboarding.package.status === 'submitted' && data.canReadSensitiveProfile && data.canReviewOnboarding}
 						<div class="review-actions">
 							<form method="POST" action="?/approve_onboarding_packet" use:enhance={withFeedback}>
@@ -939,6 +847,7 @@
 				{#if data.canReviewOnboarding && data.canReadSensitiveProfile}
 					<details>
 						<summary>Upload completed I-9</summary>
+						<p class="section-note">Complete and sign the form outside Crimini. <a href="https://www.uscis.gov/i-9" target="_blank" rel="noreferrer">Get Form I-9</a></p>
 						<form method="POST" action="?/upload_completed_i9" enctype="multipart/form-data" use:enhance={withFeedback} class="line-form">
 							<label><span>Completed Form I-9 (PDF)</span><input name="file" type="file" accept=".pdf,application/pdf" required /></label>
 							<button type="submit">Save I-9</button>
@@ -1307,8 +1216,7 @@
 	.schedule-summary > div:nth-child(2n) {
 		border-right: 0;
 	}
-	.employment-form,
-	.packet-form {
+	.employment-form {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 0.8rem;
@@ -1317,9 +1225,7 @@
 		display: grid;
 		gap: 0.28rem;
 	}
-	.employment-form > button,
-	.packet-form > button,
-	.packet-form .wide {
+	.employment-form > button {
 		grid-column: 1 / -1;
 	}
 	.department-list {
@@ -1426,24 +1332,6 @@
 	.onboarding-item :global(.form-preview) {
 		grid-column: 1 / -1;
 	}
-	.i9-verification {
-		margin-top: 1rem;
-		border-top: 1px solid var(--color-divider);
-		border-bottom: 1px solid var(--color-divider);
-	}
-	.i9-verification summary {
-		display: flex;
-		justify-content: space-between;
-		gap: 1rem;
-		padding: 0.85rem 0;
-		cursor: pointer;
-	}
-	.verification-record {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.5rem 1rem;
-		padding: 0.8rem 0;
-	}
 	.review-actions {
 		display: flex;
 		flex-wrap: wrap;
@@ -1531,7 +1419,6 @@
 		.record-grid,
 		.sensitive-grid,
 		.employment-form,
-		.packet-form,
 		.role-groups,
 		.split-workspace {
 			grid-template-columns: 1fr;

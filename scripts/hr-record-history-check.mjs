@@ -10,6 +10,7 @@ function fixture() {
   for (const [id, business, role] of [['owner','a','owner'], ['manager','a','manager'], ['employee','a','staff'], ['foreign','b','owner']]) {
     insert('users', { id, email: id + '@example.invalid', email_normalized: id + '@example.invalid', created_at: now, updated_at: now });
     insert('business_users', { business_id: business, user_id: id, role, permission_template: role === 'manager' ? 'general_manager' : role, created_at: now, updated_at: now });
+    insert('sessions', { id: id + '-session', user_id: id, session_token_hash: id + '-fixture', created_at: now, last_seen_at: now, expires_at: now + 3600 });
   }
   insert('employee_role_permissions', { business_id: 'a', user_id: 'manager', permission_key: 'view_sensitive_employee_data', is_enabled: 0, updated_at: now });
   insert('employee_onboarding_packages', { id: 'packet', business_id: 'a', user_id: 'employee', status: 'in_progress', sent_at: now, updated_at: now });
@@ -22,8 +23,8 @@ function fixture() {
   const load = loadServerModules({ '#lib/server/observability.ts': { logOperationalError() {}, logOperationalEvent() {} },
     '#lib/server/operationalEvents.ts': { async recordOperationalEventBestEffort() {} } });
   const env = { DB: db, DOC_MEDIA: bucket, SENSITIVE_DATA_KEY: 'isolated-history-encryption-key-only-value', SENSITIVE_DATA_KEY_VERSION: 'fixture' };
-  const owner = { DB: db, MEDIA_BUCKET: bucket, env, businessId: 'a', userId: 'owner', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
-  const employee = { ...owner, userId: 'employee', businessRole: 'staff', businessPermissionTemplate: 'staff', userRole: 'user' };
+  const owner = { DB: db, MEDIA_BUCKET: bucket, env, businessId: 'a', userId: 'owner', sessionId: 'owner-session', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
+  const employee = { ...owner, userId: 'employee', sessionId: 'employee-session', businessRole: 'staff', businessPermissionTemplate: 'staff', userRole: 'user' };
   const admin = load('src/lib/server/admin.ts'), records = load('src/lib/server/hrPacketRecords.ts'), history = load('src/lib/server/hrRecordHistory.ts');
   const request = () => { const body = new FormData(); for (const [key, value] of Object.entries({ item_id: 'item', signed_name: 'Corrected signer', official_form_confirmed: '1' })) body.set(key, value);
     body.set('file', pdfFile('corrected.pdf')); return new Request('https://criminiops.com/onboarding', { method: 'POST', body }); };
@@ -79,6 +80,69 @@ await check('sensitive file audit failure never returns the requested document',
     assert.ok(!(await response.text()).includes('original bytes'));
   }
 });
+await check('revoking a manager permission during storage retrieval prevents document delivery', async t => {
+  t.sqlite.exec("UPDATE employee_role_permissions SET is_enabled=1 WHERE user_id='manager' AND permission_key='view_sensitive_employee_data'");
+  const get = t.bucket.get;
+  t.bucket.get = async key => { const object = await get(key); t.sqlite.exec("UPDATE employee_role_permissions SET is_enabled=0 WHERE user_id='manager' AND permission_key='view_sensitive_employee_data'"); return object; };
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  const response=await media.GET({params:{key:t.oldKey},locals:{...t.owner,userId:'manager',sessionId:'manager-session'},request:t.readRequest});
+  assert.equal(response.status,409); assert.ok(!(await response.text()).includes('original bytes'));
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").get().n,0);
+});
+await check('revoking a session or membership during storage retrieval prevents document delivery', async t => {
+  const get=t.bucket.get;
+  for(const change of ["UPDATE sessions SET revoked_at=1 WHERE id='employee-session'", "UPDATE business_users SET is_active=0 WHERE user_id='employee'"]) {
+    t.sqlite.exec("UPDATE sessions SET revoked_at=NULL WHERE id='employee-session'; UPDATE business_users SET is_active=1 WHERE user_id='employee'");
+    t.bucket.get=async key=>{const object=await get(key);t.sqlite.exec(change);return object;};
+    const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+    const response=await media.GET({params:{key:t.oldKey},locals:t.employee,request:t.readRequest});
+    assert.equal(response.status,409);assert.ok(!(await response.text()).includes('original bytes'));
+  }
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").get().n,0);
+});
+await check('a removed file reference cannot be delivered after storage retrieval', async t => {
+  const get=t.bucket.get;
+  t.bucket.get=async key=>{const object=await get(key);t.sqlite.exec("UPDATE employee_onboarding_items SET file_url='' WHERE id='item'");return object;};
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  const response=await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest});
+  assert.equal(response.status,409);assert.ok(!(await response.text()).includes('original bytes'));
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").get().n,0);
+});
+await check('direct employer I-9 access is audited and fails closed when its reference changes', async t => {
+  t.sqlite.exec("UPDATE employee_onboarding_items SET file_url='' WHERE id='item'");
+  t.insert('employee_compliance_documents',{id:'direct-i9',business_id:'a',user_id:'employee',document_type:'i9_direct',status:'stored',file_url:t.oldUrl,file_name:'fixture.pdf',created_at:now,updated_at:now});
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  assert.equal((await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest})).status,200);
+  const audit=t.sqlite.prepare("SELECT metadata_json FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").get();
+  assert.equal(JSON.parse(audit.metadata_json).recordKind,'direct_i9');
+  const get=t.bucket.get;t.bucket.get=async key=>{const object=await get(key);t.sqlite.exec("UPDATE employee_compliance_documents SET file_url='' WHERE id='direct-i9'");return object;};
+  assert.equal((await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest})).status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").get().n,1);
+});
+await check('template-only access rechecks membership and assigned forms remain private', async t => {
+  t.sqlite.exec("UPDATE employee_onboarding_items SET file_url='' WHERE id='item'");
+  t.insert('employee_onboarding_template_items',{id:'template',business_id:'a',item_type:'document',title:'Fixture',source_file_url:t.oldUrl,created_at:now,updated_at:now});
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  assert.equal((await media.GET({params:{key:t.oldKey},locals:t.employee,request:t.readRequest})).status,404);
+  assert.equal((await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest})).status,200);
+  const get=t.bucket.get;t.bucket.get=async key=>{const object=await get(key);t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return object;};
+  assert.equal((await media.GET({params:{key:t.oldKey},locals:t.owner,request:t.readRequest})).status,409);
+});
+await check('obsolete unscoped template-only file references cannot bypass HR access', async t => {
+  const key='businesses/a/documents/obsolete-template.pdf',url='/api/documents/media/'+key;
+  t.objects.set(key,'private fixture');
+  t.insert('employee_onboarding_template_items',{id:'obsolete',business_id:'a',item_type:'document',title:'Fixture',source_file_url:url,created_at:now,updated_at:now});
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  for(const locals of [t.employee,t.owner]) {
+    const response=await media.GET({params:{key},locals,request:t.readRequest});
+    assert.equal(response.status,404);assert.ok(!(await response.text()).includes('private fixture'));
+  }
+});
+await check('a session belonging to another actor cannot read a private HR file', async t => {
+  const media=t.load('src/routes/api/documents/media/[...key]/+server.ts');
+  const response=await media.GET({params:{key:t.oldKey},locals:{...t.employee,sessionId:'owner-session'},request:t.readRequest});
+  assert.equal(response.status,409);assert.ok(!(await response.text()).includes('original bytes'));
+});
 await check('employer I-9, retained copy and correction reads identify their actual packet record', async t => {
   const media = t.load('src/routes/api/documents/media/[...key]/+server.ts');
   t.sqlite.exec("UPDATE employee_onboarding_items SET file_url=''");
@@ -105,10 +169,11 @@ await check('shared assigned forms and retained originals use the requesting emp
   t.sqlite.prepare('UPDATE employee_onboarding_items SET source_file_url=?').run('/api/documents/media/' + source);
   t.insert('users', { id:'second',email:'second@example.invalid',email_normalized:'second@example.invalid',created_at:now,updated_at:now });
   t.insert('business_users', { business_id:'a',user_id:'second',role:'staff',permission_template:'staff',created_at:now,updated_at:now });
+  t.insert('sessions', { id:'second-session',user_id:'second',session_token_hash:'second-fixture',created_at:now,last_seen_at:now,expires_at:now+3600 });
   t.insert('employee_onboarding_packages', { id:'second-packet',business_id:'a',user_id:'second',sent_at:now,updated_at:now });
   t.insert('employee_onboarding_items', { id:'second-item',package_id:'second-packet',business_id:'a',user_id:'second',item_type:'document',title:'Assigned form',
     source_file_url:'/api/documents/media/'+source,created_at:now });
-  const media = t.load('src/routes/api/documents/media/[...key]/+server.ts'), locals={...t.employee,userId:'second'};
+  const media = t.load('src/routes/api/documents/media/[...key]/+server.ts'), locals={...t.employee,userId:'second',sessionId:'second-session'};
   assert.equal((await media.GET({params:{key:source},locals,request:t.readRequest})).status,200);
   assert.equal((await media.GET({params:{key:t.oldKey},locals,request:t.readRequest})).status,403);
   await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env);
@@ -144,35 +209,18 @@ await check('former employee packet retrieval remains authorized without restori
 });
 await check('existing HR consultant permissions allow records without granting management powers', async t => {
   t.sqlite.exec("UPDATE business_users SET role='external',permission_template='hr_consultant' WHERE user_id='manager';DELETE FROM employee_role_permissions WHERE user_id='manager'");
-  assert.equal((await t.read({ ...t.owner, userId: 'manager', businessRole: 'external', businessPermissionTemplate: 'hr_consultant' })).status, 200);
+  assert.equal((await t.read({ ...t.owner, userId: 'manager', sessionId: 'manager-session', businessRole: 'external', businessPermissionTemplate: 'hr_consultant' })).status, 200);
 });
-await check('employee I-9 correction preserves previous employer attestation before invalidating it', async t => {
+await check('employee I-9 submission is disabled in favor of employer upload', async t => {
   t.sqlite.exec("UPDATE employee_onboarding_items SET form_key='federal_i9'");
   t.insert('employee_i9_verifications', { id: 'verification', business_id: 'a', user_id: 'employee', package_id: 'packet', status: 'verified',
     verifier_name: 'Original verifier', verifier_title: 'Manager', attested_at: now - 20, completed_i9_file_url: t.oldUrl, created_at: now, updated_at: now });
   t.insert('employee_i9_document_copies', { id: 'copy', business_id: 'a', user_id: 'employee', verification_id: 'verification',
     file_url: t.oldUrl, file_name: 'retained.pdf', uploaded_at: now, uploaded_by: 'owner' });
-  assert.equal((await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env)).success, true);
-  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_revisions').get().n, 2);
-  assert.equal(t.sqlite.prepare('SELECT status FROM employee_i9_verifications').get().status, 'pending');
-  assert.equal(t.sqlite.prepare('SELECT completed_i9_file_url FROM employee_i9_verifications').get().completed_i9_file_url, '');
-  const id = t.sqlite.prepare("SELECT id FROM employee_onboarding_revisions WHERE record_kind='i9'").get().id;
-  const record = await t.read(t.owner, id); assert.equal(record.status, 200);
-  assert.equal(record.selected.snapshot.record.verifier_name, 'Original verifier'); assert.ok(t.objects.has(t.oldKey));
-  assert.equal(record.selected.snapshot.record.document_copies[0].file_name, 'retained.pdf');
-  t.sqlite.exec("UPDATE employee_onboarding_packages SET status='submitted',submitted_at=1");
-  const omittedFile = formRequest({ package_id: 'packet', document_selection: 'list_a', employee_first_day: '2026-11-01', examined_at: '2026-11-02',
-    verifier_name: 'New verifier', verifier_title: 'Manager', attested: '1' });
-  assert.equal((await t.admin.verifyEmployeeI9(omittedFile, t.owner)).status, 400);
-});
-await check('new employer verification during an employee correction rejects the older write', async t => {
-  t.sqlite.exec("UPDATE employee_onboarding_items SET form_key='federal_i9'");
-  const put = t.bucket.put;
-  t.bucket.put = async key => { await put(key); t.insert('employee_i9_verifications', { id: 'concurrent', business_id: 'a', user_id: 'employee',
-    package_id: 'packet', status: 'verified', verifier_name: 'Concurrent verifier', attested_at: now, created_at: now, updated_at: now }); };
-  assert.equal((await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env)).status, 409);
-  assert.equal(t.sqlite.prepare('SELECT verifier_name FROM employee_i9_verifications').get().verifier_name, 'Concurrent verifier');
-  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_revisions').get().n, 0); assert.equal(t.objects.size, 1);
+  assert.equal((await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env)).status, 400);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_revisions').get().n, 0);
+  assert.equal(t.sqlite.prepare('SELECT status FROM employee_i9_verifications').get().status, 'verified');
+  assert.ok(t.objects.has(t.oldKey));
 });
 await check('read receipt failure exposes no packet data', async t => {
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_sensitive_record_audit BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
@@ -183,6 +231,11 @@ await check('authority revoked between load and audited response rejects the res
   const batch = t.db.batch;
   t.db.batch = async statements => { t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'"); return batch(statements); };
   const result = await t.read(); assert.equal(result.status, 409); assert.equal(result.packet, undefined);
+});
+await check('session revoked before packet read receipt rejects all packet data', async t => {
+  const batch=t.db.batch;
+  t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return batch(statements);};
+  const result=await t.read();assert.equal(result.status,409);assert.equal(result.packet,undefined);
 });
 await check('history is immutable, encrypted and bound to its tenant/person/revision identity', async t => {
   await t.admin.submitEmployeeOnboardingItem(t.request(), t.employee, t.env);

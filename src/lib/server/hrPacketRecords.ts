@@ -1,6 +1,6 @@
 import { loadEmployeeOnboarding } from '#lib/server/admin.ts';
 import { listHrRevisions, loadHrRevision } from '#lib/server/hrRecordHistory.ts';
-import { readHrFileAuthority, commitHrFileWrite } from '#lib/server/hrFileWrites.ts';
+import { readHrFileAuthority, commitHrFileWrite, liveHrSessionSql } from '#lib/server/hrFileWrites.ts';
 
 type DB = App.RuntimeEnv['DB'];
 export type HrPacketActivity = {
@@ -65,7 +65,7 @@ const packetProofSql = `SELECT json_array(p.status, p.updated_at, p.locked_at,
 export async function readEmployeeHrPacket(locals: App.Locals, request: Request, userId: string,
   packageId: string, revisionId?: string, offset = 0, exporting = false) {
   const db = locals.DB, businessId = locals.businessId;
-  if (!db || !businessId || !locals.userId) return { status: 401 as const };
+  if (!db || !businessId || !locals.userId || !locals.sessionId) return { status: 401 as const };
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records', userId);
   if (!authority) return { status: 403 as const };
   const bounds = await db.prepare(`SELECT COUNT(*) AS n FROM employee_onboarding_items
@@ -82,7 +82,8 @@ export async function readEmployeeHrPacket(locals: App.Locals, request: Request,
   const outcome = await commitHrFileWrite(db, request, authority, {
     action: exporting ? 'employee_hr_packet_summary_exported' : 'employee_hr_packet_record_read', targetUserId: userId,
     metadata: { packageId, revisionId: revisionId ?? null, offset },
-    condition: `(SELECT proof FROM (${packetProofSql})) IS ?`, values: [businessId, userId, packageId, before.proof],
+    condition: `(SELECT proof FROM (${packetProofSql})) IS ? AND ${liveHrSessionSql}`,
+    values: [businessId, userId, packageId, before.proof, locals.sessionId, authority.actor],
     writes: id => [db.prepare(`INSERT INTO employee_sensitive_record_audit
       (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
       SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at

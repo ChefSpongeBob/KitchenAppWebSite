@@ -96,10 +96,6 @@
       state: string;
       items: PacketRecommendation[];
     };
-    hrSettings: {
-      retain_i9_document_copies: number;
-      everify_participant: number;
-    };
     canReviewOnboarding: boolean;
     canManageOnboarding: boolean;
     canManageHrSetup: boolean;
@@ -213,10 +209,6 @@
       <div>
         <span>Acknowledgements</span>
         <strong>{acknowledgementItems}</strong>
-      </div>
-      <div>
-        <span>I-9 Policy</span>
-        <strong>{data.hrSettings.retain_i9_document_copies === 1 ? 'Copies' : 'Review'}</strong>
       </div>
       {:else}
       <div>
@@ -422,33 +414,6 @@
     {/if}
 
     {#if data.activeView === 'forms' && data.canManageHrSetup}
-    <details class="workspace-section packet-setup">
-      <summary>
-        <span>
-          <span class="section-kicker">Verification</span>
-          <strong>I-9 Policy</strong>
-        </span>
-        <em>{data.hrSettings.retain_i9_document_copies === 1 ? 'Copies retained' : 'Examination record only'}</em>
-      </summary>
-      <form method="POST" action="?/save_hr_settings&view=forms" use:enhance={withFeedback} class="packet-form compact">
-        <label class="toggle-card wide">
-          <input type="checkbox" name="retain_i9_document_copies" value="1" checked={data.hrSettings.retain_i9_document_copies === 1} />
-          <span>
-            <strong>Retain copies consistently</strong>
-            <small>Store copies of documents examined for every employee. Physical examination is still required.</small>
-          </span>
-        </label>
-        <label class="toggle-card wide">
-          <input type="checkbox" name="everify_participant" value="1" checked={data.hrSettings.everify_participant === 1} />
-          <span>
-            <strong>E-Verify participant</strong>
-            <small>Requires copies when an employee presents a qualifying photo-matching document.</small>
-          </span>
-        </label>
-        <button type="submit">Save Policy</button>
-      </form>
-    </details>
-
     <details class="workspace-section packet-setup" id="packet-builder">
       <summary>
         <span>

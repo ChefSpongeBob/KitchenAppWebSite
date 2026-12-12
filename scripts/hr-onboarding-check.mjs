@@ -205,11 +205,11 @@ expect('src/lib/server/admin.ts', 'sensitive onboarding submissions store redact
   source.includes('sensitiveConfigurationFailure')
 );
 
-expect('src/lib/server/admin.ts', 'legal forms use official document artifacts instead of custom web-form replicas', (source) =>
+expect('src/lib/server/admin.ts', 'tax forms use official documents and I-9 is handled by employer upload', (source) =>
   source.includes("item_type: 'document'") &&
-  source.includes("form_key: 'federal_i9'") &&
   source.includes("form_key: 'federal_w4'") &&
-  source.includes("['federal_i9', 'federal_w4', 'state_withholding'].includes(normalized)") &&
+  source.includes("if (item.form_key === 'federal_i9') return false") &&
+  source.includes('uploadCompletedI9') &&
   !source.includes("if (formKey === 'federal_i9') {\n    const fields") &&
   !source.includes("if (formKey === 'federal_w4') {\n    const fields")
 );
@@ -263,14 +263,11 @@ expect('src/lib/server/admin.ts', 'accepted sensitive packet data is preserved a
   source.includes('immutableSnapshot')
 );
 
-expect('src/lib/server/admin.ts', 'I-9 employer review records physical inspection and document-copy policy', (source) =>
-  source.includes('verifyEmployeeI9') &&
-  source.includes("examination_method = 'physical'") &&
-  source.includes('employee_i9_verifications') &&
-  source.includes('employee_i9_document_copies') &&
-  source.includes('retain_i9_document_copies') &&
-  source.includes('everify_participant') &&
-  source.includes('employee_i9_physically_verified')
+expect('src/lib/server/admin.ts', 'completed I-9 upload is private and tied to the correct employee', (source) =>
+  source.includes('uploadCompletedI9') &&
+  source.includes("'i9_direct', 'stored'") &&
+  source.includes("action: 'employee_i9_direct_uploaded'") &&
+  source.includes("readHrFileAuthority(db, businessId, locals.userId, 'i9', userId)")
 );
 
 expect('src/routes/api/documents/media/[...key]/+server.ts', 'employee onboarding media is private and audited', (source) =>
@@ -278,7 +275,7 @@ expect('src/routes/api/documents/media/[...key]/+server.ts', 'employee onboardin
   source.includes('canAccessEmployeeSensitiveData') &&
   source.includes('employee_i9_verifications') &&
   source.includes('employee_i9_document_copies') &&
-  source.includes('employee_onboarding_media_read') &&
+  source.includes('confirmHrMediaRead') &&
   source.includes('hasBusinessCapability') &&
   source.includes("'view_sensitive_employee_data'") &&
   source.includes("headers.set('cache-control', 'private, no-store')")
@@ -288,16 +285,15 @@ expect('src/routes/admin/users/[id]/+page.server.ts', 'employee profiles load on
   source.includes('loadEmployeeOnboarding(db, employee.id, businessId') &&
   source.includes('shouldLoadOnboarding') &&
   source.includes('auditSensitiveRead: true') &&
-  source.includes('verify_i9') &&
+  source.includes('upload_completed_i9') &&
   source.includes('approve_onboarding_packet') &&
   source.includes('return_onboarding_packet') &&
   !source.includes('save_profile')
 );
 
-expect('src/routes/onboarding/+page.svelte', 'official fillable I-9 paper signature guidance is distinguished from the typed upload name', (source) =>
-  source.includes("item.form_key === 'federal_i9'") &&
-  source.includes('print and hand-sign Section 1') &&
-  source.includes('Your typed name here does not sign the form.')
+expect('src/routes/onboarding/+page.svelte', 'employee packets do not present an I-9 upload', (source) =>
+  !source.includes("item.form_key === 'federal_i9'") &&
+  !source.includes('https://www.uscis.gov/sites/default/files/document/forms/i-9.pdf')
 );
 
 expect('src/routes/admin/users/[id]/+page.svelte', 'direct completed I-9 upload is in the employee employment-records area', (source) =>
@@ -309,6 +305,16 @@ expect('src/routes/admin/users/[id]/+page.server.ts', 'direct completed I-9 uplo
   source.includes('upload_completed_i9: ({ request, locals, params }) => uploadCompletedI9(request, locals, params.id)')
 );
 
+expect('src/routes/features/+page.svelte', 'features distinguish employer I-9 upload from employee packet forms', (source) =>
+  source.includes('Employer upload of completed I-9 forms') &&
+  !source.includes('Base packet for profile, emergency contact, payroll setup, I-9')
+);
+
+expect('src/routes/how-it-works/+page.svelte', 'onboarding overview describes the separate employer I-9 upload', (source) =>
+  source.includes('upload a completed I-9 separately') &&
+  !source.includes('payroll setup, I-9, W-4')
+);
+
 expect('src/routes/onboarding/+page.server.ts', 'employees submit tenant-scoped packets from the dedicated onboarding route', (source) =>
   source.includes('loadEmployeeOnboarding') &&
   source.includes('submitEmployeeOnboardingItem') &&
@@ -318,7 +324,6 @@ expect('src/routes/onboarding/+page.server.ts', 'employees submit tenant-scoped 
 );
 
 expect('src/routes/onboarding/+page.svelte', 'employee packet uses official federal forms and one final submission', (source) =>
-  source.includes('https://www.uscis.gov/sites/default/files/document/forms/i-9.pdf') &&
   source.includes('https://www.irs.gov/pub/irs-pdf/fw4.pdf') &&
   source.includes('Submit Packet') &&
   source.includes("['submitted', 'approved'].includes(packet.status)") &&

@@ -23,7 +23,7 @@ WHERE bu.business_id = ? AND bu.user_id = ? AND COALESCE(bu.is_active, 1) = 1
   AND COALESCE(b.status, 'active') IN ('active', 'trialing', 'past_due', 'pending_payment')`;
 
 export async function readHrFileAuthority(db: D1, businessId: string, actor: string | null | undefined,
-  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records', targetUserId?: string) {
+  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records' | 'media' | 'media_template', targetUserId?: string) {
   if (!actor) return null;
   const row = await db.prepare(authoritySql).bind(businessId, actor).first<{ proof: string }>();
   if (!row) return null;
@@ -37,13 +37,45 @@ export async function readHrFileAuthority(db: D1, businessId: string, actor: str
   const has = (capability: BusinessCapability) => capabilities.includes(capability);
   const sensitive = actor === targetUserId || has('view_sensitive_employee_data') ||
     (individual.view_sensitive_employee_data !== false && state.individual.some(([key, value]) => key === 'hr_sensitive_access' && value === 1));
-  const permitted = purpose === 'records' ? has('view_people') && sensitive
+  const permitted = purpose === 'media' ? sensitive : purpose === 'media_template' ? has('view_sensitive_employee_data')
+    : purpose === 'records' ? has('view_people') && sensitive
     : purpose === 'people' ? has('admin_access') && has('manage_people')
     : purpose === 'self' ? actor === targetUserId : purpose === 'send'
     ? has('admin_access') && has('manage_onboarding') : purpose === 'template'
       ? has('admin_access') && has('manage_hr_setup') : has('review_onboarding') && sensitive;
   return permitted
     ? { businessId, actor, proof: row.proof, role: state.role, template: state.template, capabilities } : null;
+}
+
+export const liveHrSessionSql = `EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+  WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > unixepoch()
+    AND u.is_active = 1 AND u.deleted_at IS NULL
+    AND (s.device_id IS NULL OR EXISTS (SELECT 1 FROM devices d WHERE d.id = s.device_id
+      AND d.user_id = s.user_id AND d.revoked_at IS NULL)))`;
+
+// The audit receipt and all authorization/reference checks share one D1 statement.
+export async function confirmHrMediaRead(db: D1, request: Request,
+  authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
+  options: { sessionId: string; targetUserId?: string; condition: string; values: (string | number | null)[];
+    metadata?: Record<string, unknown> }) {
+  const guard = `(${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`;
+  const values = [authority.businessId, authority.actor, authority.proof, options.sessionId, authority.actor, ...options.values];
+  try {
+    if (!options.targetUserId) {
+      const row = await db.prepare(`SELECT 1 AS allowed WHERE ${guard}`).bind(...values).first<{ allowed: number }>();
+      return row ? 'saved' : 'changed';
+    }
+    const result = await db.prepare(`INSERT INTO employee_sensitive_record_audit
+      (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
+      SELECT ?, ?, ?, ?, 'employee_onboarding_media_read', ?, ?, ?, ? WHERE ${guard}`)
+      .bind(crypto.randomUUID(), authority.businessId, options.targetUserId, authority.actor,
+        await hashedAuditValue(getRequestIpAddress(request)), await hashedAuditValue(request.headers.get('user-agent')),
+        JSON.stringify(options.metadata ?? {}), Math.floor(Date.now() / 1000), ...values).run();
+    return result.meta?.changes ? 'saved' : 'changed';
+  } catch {
+    logOperationalError({ event: 'hr_media_read_failed', businessId: authority.businessId, metadata: { phase: 'commit' } });
+    return 'unavailable';
+  }
 }
 
 export async function commitHrFileWrite(db: D1, request: Request,

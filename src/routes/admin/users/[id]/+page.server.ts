@@ -10,7 +10,6 @@ import {
 	deleteUser,
 	loadAdminEmployeeProfile,
 	loadAdminUsers,
-	loadBusinessHrSettings,
 	loadEmployeeEmploymentRecord,
 	loadEmployeeHrPosAccess,
 	loadEmployeeOnboarding,
@@ -23,8 +22,7 @@ import {
 	updateEmployeeVerificationCheck,
 	updateUserBusinessPermissions,
 	updateUserCapabilityOverrides,
-	uploadCompletedI9,
-	verifyEmployeeI9
+	uploadCompletedI9
 } from '#lib/server/admin.ts';
 import { ensureDefaultBusinessPositions, loadBusinessPositions } from '#lib/server/business.ts';
 import {
@@ -145,7 +143,6 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		roleDefinitions,
 		roleAccessMap,
 		onboarding,
-		hrSettings,
 		hrPos,
 		positions
 	] = await Promise.all([
@@ -178,9 +175,6 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 					auditSensitiveRead: true
 				})
 			: Promise.resolve({ package: null, items: [], i9Verification: null }),
-		shouldLoadOnboarding
-			? loadBusinessHrSettings(db, businessId)
-			: Promise.resolve({ retain_i9_document_copies: 0, everify_participant: 0 }),
 		shouldLoadHrRecords
 			? loadEmployeeHrPosAccess(db, employee.id, businessId)
 			: Promise.resolve(null),
@@ -213,7 +207,6 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		profile,
 		employment,
 		onboarding,
-		hrSettings,
 		hrPos:
 			hrPos && !canReadSensitiveProfile
 				? {
@@ -269,7 +262,6 @@ export const actions: Actions = {
 		updateEmployeeVerificationCheck(request, locals),
 	send_onboarding_package: ({ request, locals, url }) =>
 		sendEmployeeOnboardingPackage(request, locals, url.origin, locals.env),
-	verify_i9: ({ request, locals }) => verifyEmployeeI9(request, locals),
 	upload_completed_i9: ({ request, locals, params }) => uploadCompletedI9(request, locals, params.id),
 	approve_onboarding_packet: ({ request, locals }) =>
 		approveEmployeeOnboardingPackage(request, locals),

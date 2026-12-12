@@ -30,6 +30,7 @@ const { outputFiles } = await build({
         for(const id of ['a','b']) statements.push(db.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
         for(const [id,business,role] of [['owner','a','owner'],['employee','a','staff'],['direct','a','staff'],['manager','a','manager'],['foreign','b','owner']]) {
           statements.push(db.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
+          statements.push(db.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-fixture',now,now,now+3600));
           statements.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
         }
         statements.push(db.prepare("INSERT INTO employee_onboarding_template_items(id,business_id,item_type,title,source_file_url,source_file_name,created_at,updated_at,created_by) VALUES('template','a','acknowledgement','Handbook',?,'old.pdf',?,?,'owner')").bind(fileUrl(templateKey),now,now));
@@ -49,9 +50,11 @@ const { outputFiles } = await build({
       if(path==='/release') {waiting=false;return Response.json({ok:true});}
       if(path==='/revoke') {await db.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return Response.json({ok:true});}
       if(path==='/restore') {await db.exec("UPDATE business_users SET is_active=1 WHERE user_id='owner'");return Response.json({ok:true});}
+      if(path==='/revoke-session') {await db.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return Response.json({ok:true});}
+      if(path==='/restore-session') {await db.exec("UPDATE sessions SET revoked_at=NULL WHERE id='owner-session'");return Response.json({ok:true});}
       const actor=url.searchParams.get('actor')||'owner',businessId=actor==='foreign'?'b':'a';
       const bucket={async put(...args){const result=await bindings.DOC_MEDIA.put(...args);if(pauseNext){pauseNext=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('Isolated upload pause timed out');}return result;},delete:keys=>bindings.DOC_MEDIA.delete(keys)};
-      const locals={DB:db,env:{...bindings,SENSITIVE_DATA_KEY:'isolated-file-runtime-history-encryption-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},MEDIA_BUCKET:bucket,userId:actor,businessId,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'};
+      const locals={DB:db,env:{...bindings,SENSITIVE_DATA_KEY:'isolated-file-runtime-history-encryption-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},MEDIA_BUCKET:bucket,userId:actor,sessionId:actor+'-session',businessId,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'};
       if(path==='/direct-upload') {
         const form=new FormData();form.set('file',pdfFile('completed-i9.pdf'));
         const result=await employeeActions.upload_completed_i9({request:new Request(request.url,{method:'POST',body:form}),locals,params:{id:'direct'}});
@@ -139,6 +142,8 @@ try {
   assert.equal((await response('/media?actor=manager')).status,403);assert.equal((await response('/media?foreign=1')).status,404);
   assert.equal((await request('/delete')).success,true);
   const deleted=await request('/inspect');assert.equal(deleted.template,null);assert.equal(deleted.objects.length,5);assert.ok(deleted.objects.includes(templateKey));assert.ok(deleted.objects.includes(foreignKey));assert.ok(deleted.objects.includes(i9Key));assert.deepEqual(deleted.foreignKeys,[]);
+  assert.equal((await paused('/direct-upload',async()=>{await request('/revoke-session');})).status,409);
+  assert.equal((await request('/direct-state')).records.length,0);await request('/restore-session');
   assert.equal((await request('/direct-upload')).success,true);assert.equal((await request('/direct-upload')).success,true);
   const direct=await request('/direct-state');assert.equal(direct.records.length,2);assert.equal(direct.packets,0);
   assert.notEqual(direct.records[0].file_url,direct.records[1].file_url);assert.ok(direct.records.every(row=>row.status==='stored'));

@@ -4,7 +4,6 @@ import {
   createEmployeeOnboardingTemplateItem,
   deleteEmployeeOnboardingTemplateItem,
   installStandardEmployeeOnboardingTemplate,
-  loadBusinessHrSettings,
   loadAdminInvites,
   loadAdminUsers,
   loadEmployeeOnboardingDashboard,
@@ -12,7 +11,6 @@ import {
   loadEmployeeOnboardingTemplate,
   revokeUserInvite,
   sendEmployeeOnboardingPackage,
-  saveBusinessHrSettings,
   updateEmployeeOnboardingTemplateItem
 } from '#lib/server/admin.ts';
 import { loadScheduleDepartments } from '#lib/server/schedules.ts';
@@ -84,7 +82,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       positions: [],
       departments: [],
       recommendations: { state: '', items: [] },
-      hrSettings: { retain_i9_document_copies: 0, everify_participant: 0 },
       canReviewOnboarding,
       canManageOnboarding,
       canManageHrSetup,
@@ -99,7 +96,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     await ensureDefaultBusinessPositions(db, businessId, locals.userId ?? null);
   }
 
-  const [templateItems, onboardingRows, users, invites, positions, departments, recommendations, hrSettings] =
+  const [templateItems, onboardingRows, users, invites, positions, departments, recommendations] =
     await Promise.all([
       activeView === 'forms' && canManageHrSetup
         ? loadEmployeeOnboardingTemplate(db, businessId)
@@ -115,10 +112,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       activeView === 'invites' && canManageOnboarding ? loadScheduleDepartments(db, businessId) : [],
       activeView === 'forms' && canManageHrSetup
         ? loadEmployeeOnboardingRecommendations(db, businessId)
-        : { state: '', items: [] },
-      activeView === 'forms' && canManageHrSetup
-        ? loadBusinessHrSettings(db, businessId)
-        : { retain_i9_document_copies: 0, everify_participant: 0 }
+        : { state: '', items: [] }
     ]);
 
   return {
@@ -130,7 +124,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     positions,
     departments,
     recommendations,
-    hrSettings,
     canReviewOnboarding,
     canManageOnboarding,
     canManageHrSetup,
@@ -150,6 +143,5 @@ export const actions: Actions = {
   install_standard_packet: ({ request, locals }) => installStandardEmployeeOnboardingTemplate(request, locals),
   create_item: ({ request, locals }) => createEmployeeOnboardingTemplateItem(request, locals),
   update_item: ({ request, locals }) => updateEmployeeOnboardingTemplateItem(request, locals),
-  delete_item: ({ request, locals }) => deleteEmployeeOnboardingTemplateItem(request, locals),
-  save_hr_settings: ({ request, locals }) => saveBusinessHrSettings(request, locals)
+  delete_item: ({ request, locals }) => deleteEmployeeOnboardingTemplateItem(request, locals)
 };

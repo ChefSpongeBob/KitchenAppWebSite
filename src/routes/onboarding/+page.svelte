@@ -72,9 +72,6 @@
   }
 
   function officialForm(item: Item) {
-    if (item.form_key === 'federal_i9') {
-      return { label: 'Open Current Form I-9', url: 'https://www.uscis.gov/sites/default/files/document/forms/i-9.pdf' };
-    }
     if (item.form_key === 'federal_w4') {
       return { label: 'Open Current Form W-4', url: 'https://www.irs.gov/pub/irs-pdf/fw4.pdf' };
     }
@@ -148,14 +145,11 @@
                 <input type="hidden" name="item_id" value={item.id} />
 
                 {#if item.item_type === 'document'}
-                  {#if item.form_key === 'federal_i9'}
-                    <p class="item-note">For the USCIS fillable I-9, print and hand-sign Section 1, then upload a scanned PDF. Your typed name here does not sign the form.</p>
-                  {/if}
                   <label class="upload-field">
                     <span>{item.file_url ? 'Replace completed document' : 'Upload completed document'}</span>
                     <input name="file" type="file" accept={item.form_key ? '.pdf,application/pdf' : '.pdf,.jpg,.jpeg,.png,.webp'} required={!item.file_url} />
                   </label>
-                  {#if ['federal_i9', 'federal_w4', 'state_withholding'].includes(item.form_key)}
+                  {#if ['federal_w4', 'state_withholding'].includes(item.form_key)}
                     <label><span>Typed name</span><input name="signed_name" value={item.signed_name} required /></label>
                     <label class="check-line"><input type="checkbox" name="official_form_confirmed" value="1" required /><span>I completed and signed the current official form.</span></label>
                   {/if}

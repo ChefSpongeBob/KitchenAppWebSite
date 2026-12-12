@@ -18,6 +18,7 @@ function fixture({ retainCopies = 0 } = {}) {
   for (const [id, business, role] of [['owner','a','owner'], ['manager','a','manager'], ['employee','a','staff'], ['foreign','b','owner']]) {
     insert('users', { id, email: id + '@example.invalid', email_normalized: id + '@example.invalid', created_at: now, updated_at: now });
     insert('business_users', { business_id: business, user_id: id, role, permission_template: role === 'manager' ? 'general_manager' : role, created_at: now, updated_at: now });
+    insert('sessions', { id: id + '-session', user_id: id, session_token_hash: id + '-fixture', created_at: now, last_seen_at: now, expires_at: now + 3600 });
   }
   insert('employee_onboarding_template_items', { id: 'template', business_id: 'a', item_type: 'acknowledgement', title: 'Handbook', source_file_url: urlFor(templateKey), source_file_name: 'old.pdf', created_at: now, updated_at: now, created_by: 'owner' });
   insert('employee_onboarding_packages', { id: 'packet', business_id: 'a', user_id: 'employee', status: 'submitted', sent_at: now, submitted_at: now, updated_at: now });
@@ -29,7 +30,7 @@ function fixture({ retainCopies = 0 } = {}) {
   const load = loadServerModules({ '#lib/server/observability.ts': { logOperationalEvent() {}, logOperationalError() {} },
     '#lib/server/operationalEvents.ts': { async recordOperationalEventBestEffort() {} } });
   const admin = load('src/lib/server/admin.ts');
-  const locals = { DB: db, env: { DB: db, SENSITIVE_DATA_KEY: 'isolated-file-history-encryption-only-value', SENSITIVE_DATA_KEY_VERSION: 'fixture' }, MEDIA_BUCKET: bucket, userId: 'owner', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
+  const locals = { DB: db, env: { DB: db, SENSITIVE_DATA_KEY: 'isolated-file-history-encryption-only-value', SENSITIVE_DATA_KEY_VERSION: 'fixture' }, MEDIA_BUCKET: bucket, userId: 'owner', sessionId: 'owner-session', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner', userRole: 'admin' };
   function request(fields, files = {}) {
     const form = new FormData();
     for (const [key, value] of Object.entries(fields)) form.set(key, String(value));
@@ -276,6 +277,13 @@ await check('direct I-9 upload rejects an actor revoked during upload without ch
   assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,409);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs').get().n,0);assert.equal(t.objects.size,3);
+});
+await check('direct I-9 upload cannot commit after the uploaders session is revoked', async t => {
+  const put=t.bucket.put;t.bucket.put=async key=>{await put(key);t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_direct_uploaded'").get().n,0);
+  assert.equal(t.objects.size,3);
 });
 await check('direct I-9 recovers a lost committed response without removing the saved file', async t => {
   const batch=t.db.batch;t.db.batch=async statements=>{const result=await batch(statements);throw Error('isolated lost response');};

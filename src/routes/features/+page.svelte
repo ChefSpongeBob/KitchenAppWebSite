@@ -47,8 +47,9 @@
 			items: [
 				'Branded employee invite email',
 				'Employee account setup from invite',
-				'Base packet for profile, emergency contact, payroll setup, I-9, W-4, and acknowledgements',
-				'State withholding slot when business state is registered',
+				'Base packet for personal details, emergency contact, payroll setup, and W-4',
+				'Optional state forms, documents, and acknowledgements',
+				'Employer upload of completed I-9 forms',
 				'Manager review and employee file history'
 			],
 			image: '/marketing/app/employee-homepage.png',

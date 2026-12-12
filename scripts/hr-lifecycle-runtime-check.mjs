@@ -12,7 +12,7 @@ const config=JSON.parse(readFileSync('wrangler.jsonc','utf8'));
 const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-lifecycle-runtime.ts',contents:`
   import {submitEmployeeOnboardingItem,submitEmployeeOnboardingPacket,approveEmployeeOnboardingPackage,
     returnEmployeeOnboardingPackage,sendEmployeeOnboardingPackage,installStandardEmployeeOnboardingTemplate,
-    deleteEmployeeOnboardingTemplateItem,verifyEmployeeI9} from './src/lib/server/admin.ts';
+    deleteEmployeeOnboardingTemplateItem,uploadCompletedI9} from './src/lib/server/admin.ts';
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pauseNext=false,waiting=false;
   export default {async fetch(request,bindings) {
@@ -22,8 +22,8 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
       return raw.batch(statements);
     }};
     const env={...bindings,DB:db,SENSITIVE_DATA_KEY:'isolated-lifecycle-runtime-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture',APP_BASE_URL:'https://criminiops.com'};
-    const employee={DB:db,env,MEDIA_BUCKET:bindings.DOC_MEDIA,userId:'employee',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff',userRole:'user'};
-    const owner={...employee,userId:'owner',businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin',businessName:'a'};
+    const employee={DB:db,env,MEDIA_BUCKET:bindings.DOC_MEDIA,userId:'employee',sessionId:'employee-session',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff',userRole:'user'};
+    const owner={...employee,userId:'owner',sessionId:'owner-session',businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin',businessName:'a'};
     const post=(fields,files={})=>{const body=new FormData();for(const [key,value]of Object.entries(fields))body.set(key,String(value));for(const [key,value]of Object.entries(files))body.set(key,value);return new Request(request.url,{method:'POST',body});};
     const pdf=pdfFile;
     const latest=()=>db.prepare("SELECT id,status,version FROM employee_onboarding_packages WHERE business_id='a' AND user_id='employee' ORDER BY version DESC,updated_at DESC,id DESC LIMIT 1").first();
@@ -34,6 +34,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
       for(const id of ['a','b'])rows.push(raw.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
       for(const [id,business,role]of [['owner','a','owner'],['employee','a','staff'],['other','a','staff'],['foreign','b','owner']]){
         rows.push(raw.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
+        rows.push(raw.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-fixture',now,now,now+3600));
         rows.push(raw.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role,now,now));
       }
       rows.push(raw.prepare("INSERT INTO employee_profiles(business_id,user_id,real_name,updated_at) VALUES('a','employee','Previous name',?)").bind(now));
@@ -65,8 +66,8 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
       const packet=await latest();const items=(await db.prepare('SELECT id,item_type FROM employee_onboarding_items WHERE business_id=? AND package_id=? AND user_id=?').bind('a',packet.id,'employee').all()).results;
       for(const item of items){const result=await submitEmployeeOnboardingItem(post({...fields,item_id:item.id},item.item_type==='document'?{file:pdf('completed.pdf')}:{}),employee,env);if(!result.success)return Response.json({status:result.status,error:result.data?.error});}
       const submitted=await submitEmployeeOnboardingPacket(post({package_id:packet.id}),employee);if(!submitted.success)return Response.json({status:submitted.status,error:submitted.data?.error});
-      const verified=await verifyEmployeeI9(post({package_id:packet.id,document_selection:'list_a',employee_first_day:'2026-11-01',examined_at:'2026-11-02',verifier_name:'Example Verifier',verifier_title:'Manager',attested:'1'},{completed_i9:pdf('i9-completed.pdf')}),owner);
-      return Response.json({status:verified.status||200,success:verified.success||false});
+      const uploaded=await uploadCompletedI9(post({},{file:pdf('i9-completed.pdf')}),owner,'employee');
+      return Response.json({status:uploaded.status||200,success:uploaded.success||false});
     }
     if(['/form','/submit','/approve','/return','/send','/install','/delete'].includes(path)){
       const packet=await latest();let result;
@@ -119,7 +120,8 @@ try{
   await request('/add-template');assert.equal((await paused('/send?target=other',async()=>{assert.equal((await request('/delete')).success,true);})).status,409);
   const deleted=await request('/inspect');assert.equal(deleted.otherPackets,0);assert.equal(deleted.objects.length,0);
   assert.equal((await paused('/install',async()=>{assert.equal((await request('/install')).success,true);})).status,409);
-  const installed=await request('/inspect');assert.equal(installed.templates.length,5);assert.equal(new Set(installed.templates.map(row=>row.form_key)).size,5);
+  const installed=await request('/inspect');assert.equal(installed.templates.length,4);assert.equal(new Set(installed.templates.map(row=>row.form_key)).size,4);
+  assert.ok(!installed.templates.some(row=>row.form_key==='federal_i9'));
   assert.equal((await request('/save-all')).success,true);await request('/fail-snapshot');
   const before=await request('/inspect');assert.equal((await request('/approve')).status,503);
   const rolledBack=await request('/inspect');assert.deepEqual(rolledBack,before);await request('/clear');
@@ -130,5 +132,5 @@ try{
   assert.ok(complete.vaults.filter(record=>!record.encrypted_payload).every(record=>record.status==='empty'));
   assert.equal(complete.otherProfile.real_name,'PRIVATE OTHER RESTAURANT');assert.deepEqual(complete.foreignKeys,[]);
   assert.equal((await request('/form')).status,400);assert.equal((await request('/return')).status,400);
-  console.log('PASS actual Workers/D1/R2: full five-form packet, encrypted profile, official PDF uploads, physical I-9, immutable accepted/replacement versions, source deletion, installation and save/review races, atomic failure rollback and tenant preservation');
+  console.log('PASS actual Workers/D1/R2: four-form packet, independent employer I-9 upload, encrypted profile, official PDF uploads, immutable accepted/replacement versions, installation and save/review races, atomic failure rollback and tenant preservation');
 }finally{await runtime.dispose();}

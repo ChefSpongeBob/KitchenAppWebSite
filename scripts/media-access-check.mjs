@@ -54,7 +54,7 @@ assertIncludes(
 );
 
 assertIncludes(
-  'src/routes/api/documents/media/[...key]/+server.ts',
+  'src/lib/server/hrFileWrites.ts',
   'employee_onboarding_media_read',
   'employee onboarding media admin reads are audited'
 );

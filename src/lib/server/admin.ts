@@ -73,7 +73,7 @@ import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.
 import { normalizeFormText, normalizePlainTextInput } from '#lib/server/inputSanitizer.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
-import { readHrFileAuthority, commitHrFileWrite, hrFileWriteGuard } from '#lib/server/hrFileWrites.ts';
+import { readHrFileAuthority, commitHrFileWrite, hrFileWriteGuard, liveHrSessionSql } from '#lib/server/hrFileWrites.ts';
 import { validateHrDocumentUpload } from '#lib/server/hrUploadValidation.ts';
 
 type D1 = App.RuntimeEnv['DB'];
@@ -2188,15 +2188,6 @@ function defaultEmployeeOnboardingItems(_state = ''): DefaultEmployeeOnboardingI
     },
     {
       item_type: 'document',
-      form_key: 'federal_i9',
-      title: 'Federal I-9',
-      description: 'Complete and sign Section 1 of the current official Form I-9, then upload the completed PDF.',
-      source_file_url: '',
-      source_file_name: '',
-      sort_order: 3
-    },
-    {
-      item_type: 'document',
       form_key: 'federal_w4',
       title: 'Federal W-4',
       description: 'Complete and sign the current official federal Form W-4, then upload the completed PDF.',
@@ -2217,6 +2208,7 @@ function onboardingTemplateIdentity(item: Pick<EmployeeOnboardingPacketTemplateI
 }
 
 function canIncludeOnboardingTemplateItem(item: EmployeeOnboardingPacketTemplateItem) {
+  if (item.form_key === 'federal_i9') return false;
   if ('is_active' in item && item.is_active !== 1) return false;
   if (item.item_type === 'acknowledgement' && !item.source_file_url) return false;
   if (item.form_key === 'state_withholding' && !item.source_file_url) return false;
@@ -2864,6 +2856,7 @@ async function saveEmployeeOnboardingTemplateItem(request: Request, locals: App.
   if (editing && !existing) return fail(404, { error: 'Onboarding item not found.' });
   const kind = editing ? '' : String(formData.get('item_kind') ?? '').trim().toLowerCase();
   const requestedKey = kind === 'state_withholding' ? kind : String(formData.get('form_key') ?? '').trim().toLowerCase();
+  if (requestedKey === 'federal_i9') return fail(400, { error: 'Upload completed I-9 forms in the employee\'s Documents area.' });
   const requestedType = kind === 'acknowledgement' ? kind : ['document', 'state_withholding'].includes(kind)
     ? 'document' : String(formData.get('item_type') ?? '').trim();
   const itemType = ['federal_i9', 'federal_w4', 'state_withholding'].includes(requestedKey)
@@ -2944,7 +2937,7 @@ async function readOnboardingSetup(db: D1, businessId: string) {
 
 export async function loadEmployeeOnboardingTemplate(db: D1, businessId: string) {
   await ensureEmployeeOnboardingTables(db);
-  return (await readOnboardingSetup(db, businessId)).items;
+  return (await readOnboardingSetup(db, businessId)).items.filter(item => item.form_key !== 'federal_i9');
 }
 
 export async function createEmployeeOnboardingTemplateItem(request: Request, locals: App.Locals) {
@@ -3166,7 +3159,7 @@ async function hydrateProfileBackedOnboardingItems(db: D1, userId: string, busin
       condition: `(${guard.condition}) AND (${onboardingProfileSql}) IS ?`,
       values: [...guard.values, businessId, userId, profile.proof], writes: () => writes
     });
-    if (outcome === 'saved') return packet.items.map(item => completed.some(entry => entry.item.id === item.id)
+    if (outcome === 'saved') return items.map(item => completed.some(entry => entry.item.id === item.id)
       ? { ...item, status: 'submitted' as const, submitted_at: now,
         form_payload: JSON.stringify(sanitizeSensitiveOnboardingPayload(item.form_key, {})) } : item);
   } catch {
@@ -3258,7 +3251,7 @@ export async function loadEmployeeOnboarding(
         reviewed_at,
         reviewed_by
       FROM employee_onboarding_items
-      WHERE package_id = ? AND business_id = ? AND user_id = ?
+      WHERE package_id = ? AND business_id = ? AND user_id = ? AND COALESCE(form_key, '') <> 'federal_i9'
       ORDER BY sort_order ASC, created_at ASC
       `
     )
@@ -3577,7 +3570,7 @@ export async function loadEmployeeOnboardingDashboard(
         SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_items,
         SUM(CASE WHEN status = 'needs_changes' THEN 1 ELSE 0 END) AS needs_changes_items
       FROM employee_onboarding_items
-      WHERE business_id = ? AND package_id IN (SELECT value FROM json_each(?))
+      WHERE business_id = ? AND package_id IN (SELECT value FROM json_each(?)) AND COALESCE(form_key, '') <> 'federal_i9'
       GROUP BY package_id
       `
     )
@@ -6382,6 +6375,7 @@ export async function submitEmployeeOnboardingItem(request: Request, locals: App
   if (!raw) return fail(404, { error: 'Onboarding item not found.' });
   const item = { ...raw, item_type: (raw.item_type as string) === 'profile' ? 'form' as const : raw.item_type,
     form_key: (raw.item_type as string) === 'profile' && !raw.form_key ? 'personal_information' : raw.form_key };
+  if (item.form_key === 'federal_i9') return fail(400, { error: 'Your employer handles I-9 forms directly.' });
   if (item.package_status === 'approved' || item.package_locked_at !== null) return fail(400, { error: 'This onboarding package is already approved.' });
   if (item.package_status === 'submitted') return fail(400, { error: 'This onboarding package is under review. It must be returned before it can be changed.' });
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'self', item.user_id);
@@ -6474,7 +6468,8 @@ export async function submitEmployeeOnboardingPacket(request: Request, locals: A
   if (!packet || packet.user_id !== locals.userId) return fail(404, { error: 'Onboarding packet not found.' });
   if (packet.status === 'approved' || packet.locked_at !== null) return fail(400, { error: 'This onboarding packet is already accepted.' });
   if (packet.status === 'submitted') return fail(400, { error: 'This onboarding packet is already under review.' });
-  if (!packet.items.length || packet.items.some(item => item.status !== 'submitted')) {
+  const packetItems = packet.items.filter(item => item.form_key !== 'federal_i9');
+  if (!packetItems.length || packetItems.some(item => item.status !== 'submitted')) {
     return fail(400, { error: 'Complete every packet item before submitting the packet.' });
   }
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'self', packet.user_id);
@@ -6572,6 +6567,7 @@ const i9FileSnapshotSql = `SELECT p.user_id, p.status, p.locked_at,
 export async function uploadCompletedI9(request: Request, locals: App.Locals, userId: string) {
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
+  if (!locals.sessionId) return fail(401, { error: 'Sign in again before uploading.' });
   const businessId = requireBusinessId(locals);
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'i9', userId);
   if (!authority) return fail(403, { error: 'Sensitive employee data access is required.' });
@@ -6593,7 +6589,8 @@ export async function uploadCompletedI9(request: Request, locals: App.Locals, us
     outcome = await commitHrFileWrite(db, request, authority, {
       action: 'employee_i9_direct_uploaded', targetUserId: userId,
       metadata: { recordId: id, recordKind: 'direct_i9' },
-      condition: `(${onboardingEmployeeSql}) IS ?`, values: [businessId, userId, employee.proof],
+      condition: `(${onboardingEmployeeSql}) IS ? AND ${liveHrSessionSql}`,
+      values: [businessId, userId, employee.proof, locals.sessionId, authority.actor],
       writes: auditId => [db.prepare(`INSERT INTO employee_compliance_documents
         (id, business_id, user_id, document_type, status, file_url, file_name, submitted_at, created_at, updated_at)
         SELECT ?, ?, ?, 'i9_direct', 'stored', ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
@@ -6739,13 +6736,10 @@ async function reviewEmployeeOnboardingPacket(request: Request, locals: App.Loca
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'i9', packet.user_id);
   if (!authority) return fail(403, { error: 'Sensitive employee data access is required to review onboarding packets.' });
   if (packet.status !== 'submitted' || packet.locked_at !== null) return fail(400, { error: 'Only a submitted packet can be accepted or returned.' });
-  const sensitiveItems = packet.items.filter(item => item.item_type === 'form' && isSensitiveOnboardingFormKey(item.form_key));
+  const packetItems = packet.items.filter(item => item.form_key !== 'federal_i9');
+  const sensitiveItems = packetItems.filter(item => item.item_type === 'form' && isSensitiveOnboardingFormKey(item.form_key));
   if (decision === 'approved') {
-    if (!packet.items.length || packet.items.some(item => item.status !== 'submitted')) return fail(400, { error: 'Every packet item must be submitted before acceptance.' });
-    if (packet.items.some(item => item.form_key === 'federal_i9') &&
-      !packet.verifications.some(record => record.user_id === packet.user_id && record.status === 'verified')) {
-      return fail(400, { error: 'Complete the employer I-9 physical verification before accepting this packet.' });
-    }
+    if (!packetItems.length || packetItems.some(item => item.status !== 'submitted')) return fail(400, { error: 'Every packet item must be submitted before acceptance.' });
     for (const item of sensitiveItems) {
       const classification = classifyOnboardingComplianceItem(item);
       const record = packet.vaults.find(v => v.record_scope === classification.sensitiveScope && v.record_type === classification.sensitiveRecordType);
@@ -6764,7 +6758,7 @@ async function reviewEmployeeOnboardingPacket(request: Request, locals: App.Loca
         SET status = 'returned', returned_at = ?, returned_by = ?, manager_note = ?, updated_at = ?
         WHERE id = ? AND business_id = ? AND user_id = ? AND ${hrFileWriteGuard}`)
         .bind(now, authority.actor, managerNote, now, packageId, businessId, packet.user_id, auditId)];
-      const statements = packet.items.flatMap(item => prepareComplianceDocumentForOnboardingItem(db,
+      const statements = packetItems.flatMap(item => prepareComplianceDocumentForOnboardingItem(db,
         { ...item, status: 'approved', reviewed_at: now, reviewed_by: authority.actor }, authority.actor, now, auditId));
       for (const item of sensitiveItems) {
         const classification = classifyOnboardingComplianceItem(item);
@@ -6782,7 +6776,7 @@ async function reviewEmployeeOnboardingPacket(request: Request, locals: App.Loca
           .bind(now, now, businessId, packet.user_id, classification.sensitiveScope, classification.sensitiveRecordType, auditId));
       }
       statements.push(db.prepare(`UPDATE employee_onboarding_items SET status = 'approved', reviewed_at = ?, reviewed_by = ?, manager_note = ''
-        WHERE package_id = ? AND business_id = ? AND user_id = ? AND ${hrFileWriteGuard}`)
+        WHERE package_id = ? AND business_id = ? AND user_id = ? AND COALESCE(form_key, '') <> 'federal_i9' AND ${hrFileWriteGuard}`)
         .bind(now, authority.actor, packageId, businessId, packet.user_id, auditId),
       db.prepare(`UPDATE employee_onboarding_packages SET status = 'approved', approved_at = ?, approved_by = ?, locked_at = ?,
         completed_at = COALESCE(completed_at, ?), manager_note = '', updated_at = ?
@@ -6790,7 +6784,7 @@ async function reviewEmployeeOnboardingPacket(request: Request, locals: App.Loca
         .bind(now, authority.actor, now, now, now, packageId, businessId, packet.user_id, auditId),
       db.prepare(`UPDATE employee_compliance_documents SET status = 'approved', reviewed_at = ?, reviewed_by = ?, locked_at = ?, updated_at = ?
         WHERE business_id = ? AND user_id = ? AND onboarding_item_id IN
-          (SELECT id FROM employee_onboarding_items WHERE package_id = ? AND business_id = ? AND user_id = ?) AND ${hrFileWriteGuard}`)
+          (SELECT id FROM employee_onboarding_items WHERE package_id = ? AND business_id = ? AND user_id = ? AND COALESCE(form_key, '') <> 'federal_i9') AND ${hrFileWriteGuard}`)
         .bind(now, authority.actor, now, now, businessId, packet.user_id, packageId, businessId, packet.user_id, auditId),
       db.prepare(`UPDATE employee_employment_records
         SET employment_status = CASE WHEN employment_status = 'terminated' THEN employment_status ELSE 'active' END,

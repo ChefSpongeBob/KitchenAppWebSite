@@ -117,8 +117,8 @@ async function holdFirstBatch(t,operation,during) {
 await check('two standard-form installers cannot create duplicate form keys',async t=>{
   const install=()=>t.admin.installStandardEmployeeOnboardingTemplate(t.packet(),t.owner);
   assert.equal((await holdFirstBatch(t,install,async()=>{assert.equal((await install()).success,true);})).status,409);
-  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_template_items').get().n,5);
-  assert.equal(t.sqlite.prepare('SELECT COUNT(DISTINCT form_key) n FROM employee_onboarding_template_items').get().n,5);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_template_items').get().n,4);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(DISTINCT form_key) n FROM employee_onboarding_template_items').get().n,4);
 });
 await check('structured forms encrypt data and keep profile and compliance metadata consistent',async t=>{
   const before=t.queryCount;assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env)).success,true);
@@ -236,9 +236,19 @@ await check('owner packets remain optional and are created only on the explicit 
   assert.equal(t.sqlite.prepare("SELECT employment_type FROM employee_employment_records WHERE user_id='owner'").get().employment_type,'owner');
   const dashboard=await t.admin.loadEmployeeOnboardingDashboard(t.db,'a');assert.ok(dashboard.some(row=>row.user_id==='owner'&&row.package_status==='sent'));
 });
-await check('I-9 presence requires physical verification before final acceptance',async t=>{
-  t.ready();t.insert('employee_onboarding_items',{id:'i9',package_id:'packet',business_id:'a',user_id:'employee',item_type:'document',form_key:'federal_i9',title:'Federal I-9',status:'submitted',created_at:now});
-  assert.equal((await t.admin.approveEmployeeOnboardingPackage(t.packet(),t.owner)).status,400);
+await check('I-9 is not requested in new employee packets or recreated by standard setup',async t=>{
+  assert.ok(!t.admin.buildEmployeeOnboardingRecommendations().some(item=>item.title.includes('I-9')));
+  t.clear();t.insert('employee_onboarding_template_items',{id:'i9',business_id:'a',item_type:'document',form_key:'federal_i9',title:'Federal I-9',created_at:now,updated_at:now});
+  assert.equal((await t.send()).success,true);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_onboarding_items WHERE form_key='federal_i9'").get().n,0);
+  assert.ok(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_onboarding_items WHERE form_key='federal_w4'").get().n);
+  assert.equal((await t.admin.createEmployeeOnboardingTemplateItem(formRequest({form_key:'federal_i9',item_type:'document',title:'I-9'}),t.owner)).status,400);
+});
+await check('packet review does not misreport an unsubmitted I-9 as accepted',async t=>{
+  t.ready();t.insert('employee_onboarding_items',{id:'i9',package_id:'packet',business_id:'a',user_id:'employee',item_type:'document',form_key:'federal_i9',title:'Federal I-9',status:'pending',created_at:now});
+  assert.equal((await t.admin.approveEmployeeOnboardingPackage(t.packet(),t.owner)).success,true);
+  assert.equal(t.sqlite.prepare("SELECT status FROM employee_onboarding_items WHERE id='i9'").get().status,'pending');
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_i9_verifications').get().n,0);
 });
 await check('saved invitation departments and position are rechecked at commit',async t=>{
   const batch=t.db.batch; t.db.batch=async statements=>{t.sqlite.exec("UPDATE business_positions SET base_template='general_manager',account_type='manager' WHERE id='staff-position'");return batch(statements);};
