@@ -42,6 +42,7 @@ import { isSensitiveEncryptionConfigured } from '#lib/server/sensitive.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
 import { acceptExistingAccountInvitation, loadBusinessInvitation } from '#lib/server/businessInvitations.ts';
+import { validateHrDocumentUpload } from '#lib/server/hrUploadValidation.ts';
 import type { PageServerLoad } from './$types';
 
 type RegisterActiveSlideId = 'tier' | 'business' | 'security' | 'schedule' | 'purchase';
@@ -248,11 +249,6 @@ function isLogoUpload(file: File) {
 	if (file.type === 'image/png') return extension === 'png';
 	if (file.type === 'image/webp') return extension === 'webp';
 	return false;
-}
-
-async function hasPdfSignature(file: File) {
-	const bytes = new Uint8Array(await file.slice(0, 5).arrayBuffer());
-	return bytes.length === 5 && String.fromCharCode(...bytes) === '%PDF-';
 }
 
 async function hasLogoSignature(file: File) {
@@ -503,7 +499,7 @@ export const actions: Actions = {
 					? (
 							await Promise.all(
 								businessDocuments.map(async (file) =>
-									file.size > 15 * 1024 * 1024 || !isPdfUpload(file) || !(await hasPdfSignature(file))
+									file.size > 15 * 1024 * 1024 || !isPdfUpload(file) || Boolean(await validateHrDocumentUpload(file, true))
 								)
 							)
 						).some(Boolean)
@@ -516,7 +512,7 @@ export const actions: Actions = {
 				businessMenu &&
 				(businessMenu.size > 15 * 1024 * 1024 ||
 					!isPdfUpload(businessMenu) ||
-					!(await hasPdfSignature(businessMenu)))
+					Boolean(await validateHrDocumentUpload(businessMenu, true)))
 			) {
 				return registerFailure(400, 'Menu upload must be a PDF under 15MB.', 'business', submittedValues);
 			}

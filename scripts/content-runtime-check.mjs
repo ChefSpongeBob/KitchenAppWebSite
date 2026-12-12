@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { createTestD1 } from './helpers/test-d1.mjs';
+import { pdfFixture } from './helpers/test-files.mjs';
 
 const fixture = createTestD1();
 const schema = fixture.sqlite.prepare(`SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
@@ -34,6 +35,11 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
       ready=true;
     }
     const body=await request.json();
+    if(body.operation==='inspect-media') {
+      const listed=await env.MEDIA.list();
+      return Response.json({keys:listed.objects.map(item=>item.key),
+        contents:listed.objects.length ? await (await env.MEDIA.get(listed.objects[0].key)).text() : null});
+    }
     if(body.operation==='inspect')return Response.json({
       sections:(await db.prepare('SELECT id,domain FROM list_sections ORDER BY id').all()).results,
       items:(await db.prepare('SELECT id,is_checked FROM list_items ORDER BY id').all()).results,
@@ -54,7 +60,17 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     if(body.operation==='clear'){await db.exec('DROP TRIGGER fixture_failure');return Response.json({ok:true});}
     const locals={DB:db,env,businessId:'a',userId:'a',userRole:'admin',businessRole:'owner',businessPermissionTemplate:'owner',
       MEDIA_BUCKET:{async delete(keys){removed.push(...(Array.isArray(keys)?keys:[keys]));}}};
-    const form=new Request('https://fixture.example.invalid/admin/creator',{method:'POST',body:new URLSearchParams(body.fields??{})});
+    const upload=body.operation==='upload-document';
+    if(upload) locals.MEDIA_BUCKET=body.fields.failPut ? {
+      async put(key,stream,options){await env.MEDIA.put(key,stream,options);throw Error('lost upload response');},
+      async delete(key){return env.MEDIA.delete(key);}
+    } : env.MEDIA;
+    const data=upload ? new FormData() : new URLSearchParams(body.fields??{});
+    if(upload){
+      data.set('title',body.fields.title);data.set('category','Docs');data.set('section','Docs');
+      data.set('file',new File([body.fields.bytes],body.fields.name,{type:body.fields.mime}));
+    }
+    const form=new Request('https://fixture.example.invalid/admin/creator',{method:'POST',body:data});
     try{
       const result=body.operation==='first'?await createListSection(form,locals)
         :body.operation==='recipe'?await createRecipe(form,locals)
@@ -62,7 +78,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
         :body.operation==='complete'?await setListItemCompletion(db,'a','preplists','a','a','a',1)
         :body.operation==='moderate'?await approveWhiteboard(form,locals)
         :body.operation==='todo'?await createTodo(form,locals)
-        :body.operation==='document'?await createDocument(form,locals)
+        :body.operation==='document'||upload?await createDocument(form,locals)
         :body.operation==='delete-category'?await deleteCreatorCategory(form,locals)
         :await whiteboard({locals,request:new Request('https://fixture.example.invalid/api/whiteboard',{method:'POST',body:JSON.stringify(body.fields)})});
       return result instanceof Response?result:Response.json(result);
@@ -79,7 +95,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
 });
 const runtime = new Miniflare({ host:'127.0.0.1',port:0,cf:false,telemetry:{enabled:false},workers:[{
   config:{name:'content-runtime-check',compatibilityDate:config.compatibility_date,compatibilityFlags:config.compatibility_flags,
-    env:{DB:{type:'d1',id:'isolated-content-runtime'}},manifest:{mainModule:'index.js',modules:{'index.js':{type:'esm',contents:outputFiles[0].text}}}},
+    env:{DB:{type:'d1',id:'isolated-content-runtime'},MEDIA:{type:'r2',name:'isolated-content-media'}},manifest:{mainModule:'index.js',modules:{'index.js':{type:'esm',contents:outputFiles[0].text}}}},
   dev:{outboundService:{type:'fetcher',handler:()=>{throw Error('Content tests must not send network requests');}}}
 }]});
 const dispatch=(operation,fields={},failure)=>runtime.dispatchFetch('https://fixture.example.invalid',{
@@ -115,5 +131,14 @@ try{
   assert.equal((await action('delete-category',{editor_type:'document',category:'Docs',delete_with_content:1})).success,true);
   assert.deepEqual((await inspect()).removed,['businesses/a/documents/unused.pdf']);
   assert.deepEqual((await inspect()).foreignKeys,[]);
+  const file={title:'Uploaded handbook',name:'handbook.pdf',mime:'application/pdf'};
+  assert.equal((await action('upload-document',{...file,bytes:'<html>not a PDF</html>'})).status,400);
+  assert.deepEqual((await action('inspect-media')).keys,[]);
+  assert.equal((await action('upload-document',{...file,bytes:pdfFixture(),failPut:true})).status,503);
+  assert.deepEqual((await action('inspect-media')).keys,[]);
+  assert.equal((await action('upload-document',{...file,bytes:pdfFixture()})).success,true);
+  const media=await action('inspect-media');
+  assert.equal(media.keys.length,1);assert.equal(media.contents,pdfFixture());
+  console.log('PASS actual Workers/D1/R2: valid document bytes persist; malformed uploads and lost put responses leave no object');
   console.log('PASS actual Workers/D1 content: first-item/category/completion/vote atomicity, replay guards, tenant moderation and assignment denials; no network or production data');
 }finally{await runtime.dispose();}

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createTestD1, loadServerModules, formRequest } from './helpers/test-d1.mjs';
+import { pdfFile } from './helpers/test-files.mjs';
 
 const now = Math.floor(Date.now() / 1000);
 const email = 'new-account@example.invalid';
@@ -45,8 +46,8 @@ function fixture({ owner = false, packet = true, inviteOverrides = {}, afterHash
     let request = formRequest(values, path);
     if (uploads) {
       const form = new FormData(); for (const [key, value] of Object.entries(values)) form.set(key, value);
-      form.set('business_documents', new File(['%PDF-1.7 fixture document'], 'handbook.pdf', { type: 'application/pdf' }));
-      form.set('business_menu', new File(['%PDF-1.7 fixture menu'], 'menu.pdf', { type: 'application/pdf' }));
+      form.set('business_documents', uploads.document ?? pdfFile('handbook.pdf'));
+      form.set('business_menu', uploads.menu ?? pdfFile('menu.pdf'));
       form.set('business_logo', new File([new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,0])], 'logo.png', { type: 'image/png' }));
       request = new Request('https://criminiops.com' + path, { method: 'POST', body: form });
     }
@@ -90,6 +91,11 @@ await check('late session failure cannot strand an invited account, packet or co
 await check('purchaser billing failure rolls back restaurant, profile, legal acceptance, session and uploaded files', async t => {
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON store_billing_placeholders BEGIN SELECT RAISE(ABORT,'isolated billing setup failure'); END");
   const result = await t.act(undefined, true); t.unchanged(); assert.equal(result.status, 503);
+}, { owner: true });
+await check('purchaser rejects incomplete documents and menus before writing any records or objects', async t => {
+  const incomplete = new File(['%PDF-1.7\nincomplete'], 'broken.pdf', { type: 'application/pdf' });
+  assert.equal((await t.act(undefined, { document: incomplete })).status, 400); t.unchanged();
+  assert.equal((await t.act(undefined, { menu: incomplete })).status, 400); t.unchanged();
 }, { owner: true });
 await check('an invite revoked during hashing cannot create an account or membership', async t => {
   assert.equal((await t.act()).status, 409); t.unchanged();

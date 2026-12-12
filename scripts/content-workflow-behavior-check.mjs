@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createTestD1, loadServerModules, formRequest } from './helpers/test-d1.mjs';
+import { pdfFile } from './helpers/test-files.mjs';
 
 const failures = [];
 async function check(name, run) {
@@ -161,7 +162,7 @@ await check('document names accept punctuation and standalone creation registers
 await check('document plus category failure preserves saved records and cleans a failed new upload', async ({ admin, locals, request, sqlite, objects }) => {
   sqlite.exec("CREATE TRIGGER fixture_registry BEFORE INSERT ON creator_category_registry BEGIN SELECT RAISE(ABORT,'document category rollback'); END");
   const form = new FormData(); form.set('title', 'New handbook'); form.set('category', 'New');
-  form.set('file', new File(['%PDF-fixture'], 'handbook.pdf', { type: 'application/pdf' }));
+  form.set('file', pdfFile('handbook.pdf'));
   await assert.rejects(admin.createDocument(new Request('https://criminiops.com/admin/creator', { method: 'POST', body: form }), locals), /document category rollback/);
   assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM documents WHERE title='New handbook'").get().n, 0);
   assert.equal(objects.size, 2);

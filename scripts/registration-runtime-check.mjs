@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createTestD1 } from './helpers/test-d1.mjs';
+import { pdfFixture } from './helpers/test-files.mjs';
 
 const fixture = createTestD1();
 const schema = fixture.sqlite.prepare(`SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
@@ -59,7 +60,7 @@ const { outputFiles } = await build({
           ...(owner?{business_name:'Concurrent Restaurant',owner_title:'Owner',plan_tier:'medium',purchase_mode:'buy_now',liability_agreement_accepted:'1',
             schedule_setup:JSON.stringify([{name:'Dining',roles:['Server']}])}:{invite_code:legacy?'UNSCOPED':'RUNTIME-REGISTRATION'})};
         for(const [key,value] of Object.entries(fields))form.set(key,value);
-        if(owner)form.set('business_documents',new File(['%PDF-1.7 isolated handbook'],'handbook.pdf',{type:'application/pdf'}));
+        if(owner)form.set('business_documents',new File([${JSON.stringify(pdfFixture())}],'handbook.pdf',{type:'application/pdf'}));
         const requestUrl='https://criminiops.com/register'+(owner?'':'?invite='+fields.invite_code);
         const cookies=new Map();
         try {

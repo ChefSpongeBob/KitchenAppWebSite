@@ -138,11 +138,12 @@
 	},
 	"overrides": {
 		"@capacitor/cli": {
-			"rimraf": "6.1.4"
+			"rimraf": "6.1.4",
+			"tar": "8.1.7"
 		},
 		"esbuild": "^0.28.1",
 		"undici": "^7.28.0",
-		"ws": "^8.21.0",
+		"ws": "^8.23.2",
 		"deepmerge": "$deepmerge"
 	}
 }

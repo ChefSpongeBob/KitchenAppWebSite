@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createTestD1, loadServerModules } from './helpers/test-d1.mjs';
+import { pdfFile } from './helpers/test-files.mjs';
 
 const test = createTestD1();
 const { sqlite, db } = test;
@@ -20,13 +21,35 @@ function insert(table, row) {
 function request(fields, upload = true) {
   const body = new FormData();
   for (const [key, value] of Object.entries({ id: 'doc-a', title: 'Handbook', slug: 'handbook', category: 'Kitchen', section: 'Docs', file_url: oldUrl, ...fields })) body.set(key, value);
-  if (upload) body.set('file', new File(['%PDF-fixture'], 'handbook.pdf', { type: 'application/pdf' }));
+  if (upload) body.set('file', upload instanceof File ? upload : pdfFile('handbook.pdf'));
   return new Request('https://criminiops.com/admin/creator', { method: 'POST', body });
 }
 try {
   for (const business of ['a', 'b']) insert('businesses', { id: business, name: business, slug: business, created_at: now, updated_at: now });
   insert('documents', { id: 'doc-a', business_id: 'a', title: 'Handbook', slug: 'handbook', section: 'Docs', category: 'Kitchen', file_url: oldUrl, created_at: now, updated_at: now });
   objects.add(oldKey); objects.add(foreignKey);
+  for (const unsafeUrl of ['javascript:alert(1)', 'java\nscript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///private.pdf']) {
+    assert.equal((await admin.createDocument(request({ slug: 'unsafe-url', file_url: unsafeUrl }, false), locals)).status, 400);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM documents WHERE slug='unsafe-url'").get().n, 0);
+  }
+  assert.equal((await admin.createDocument(request({ slug: 'normal-link', file_url: 'https://example.invalid/handbook.pdf' }, false), locals)).success, true);
+  for (const badFile of [
+    new File(['<html>not a PDF</html>'], 'handbook.pdf', { type: 'application/pdf' }),
+    new File(['%PDF-1.7\nincomplete'], 'handbook.pdf', { type: 'application/pdf' }),
+    new File(['not an image'], 'handbook.png', { type: 'image/png' })
+  ]) {
+    const before = new Set(objects);
+    assert.equal((await admin.createDocument(request({ slug: 'invalid' }, badFile), locals)).status, 400);
+    assert.equal((await admin.updateDocument(request({ existing_file_url: oldUrl }, badFile), locals)).status, 400);
+    assert.deepEqual(objects, before, 'Invalid documents must never be written to storage');
+    assert.equal(sqlite.prepare("SELECT file_url FROM documents WHERE id='doc-a'").get().file_url, oldUrl);
+  }
+  const failedPut = { ...bucket, async put(key) { await bucket.put(key); throw new Error('lost upload response'); } };
+  const beforeFailedPut = new Set(objects);
+  assert.equal((await admin.createDocument(request({ slug: 'failed-put' }), { ...locals, MEDIA_BUCKET: failedPut })).status, 503);
+  assert.equal((await admin.updateDocument(request({ existing_file_url: oldUrl }), { ...locals, MEDIA_BUCKET: failedPut })).status, 503);
+  assert.deepEqual(objects, beforeFailedPut, 'A failed upload response must not leave an unreferenced object');
+  assert.equal(sqlite.prepare("SELECT file_url FROM documents WHERE id='doc-a'").get().file_url, oldUrl);
   sqlite.exec("CREATE TRIGGER test_document_failure BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'document rollback'); END");
   await assert.rejects(admin.updateDocument(request({ existing_file_url: oldUrl }), locals), /document rollback/);
   assert.equal(sqlite.prepare("SELECT file_url FROM documents WHERE id='doc-a'").get().file_url, oldUrl);

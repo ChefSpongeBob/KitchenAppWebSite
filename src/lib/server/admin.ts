@@ -547,13 +547,18 @@ async function uploadDocumentMedia(
 
   const normalizedSlug = normalizeSlug(slug) || 'document';
   const key = `businesses/${businessId}/documents/${normalizedSlug}/${Date.now()}-${crypto.randomUUID()}.${extension}`;
-  await bucket.put(key, file.stream() as unknown as WorkerReadableStream, {
-    httpMetadata: {
-      contentType: ({ pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
-        webp: 'image/webp', gif: 'image/gif' } as Record<string, string>)[extension] ?? 'application/octet-stream',
-      cacheControl: 'private, max-age=0'
-    }
-  });
+  try {
+    await bucket.put(key, file.stream() as unknown as WorkerReadableStream, {
+      httpMetadata: {
+        contentType: ({ pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
+          webp: 'image/webp', gif: 'image/gif' } as Record<string, string>)[extension] ?? 'application/octet-stream',
+        cacheControl: 'private, max-age=0'
+      }
+    });
+  } catch (error) {
+    await bucket.delete(key).catch(() => console.warn('Document upload cleanup unavailable.'));
+    throw error;
+  }
 
   const encodedKey = key
     .split('/')
@@ -4878,6 +4883,8 @@ export async function createDocument(request: Request, locals: App.Locals) {
     if (!isAllowedDocumentUpload(contentType, extension)) {
       return fail(400, { error: 'Only PDF and image uploads are supported.' });
     }
+    const uploadError = await validateHrDocumentUpload(upload);
+    if (uploadError) return fail(400, { error: uploadError });
 
     if (!locals.MEDIA_BUCKET) {
       return fail(503, { error: 'Document media bucket is not configured. Use File URL for now.' });
@@ -4894,6 +4901,14 @@ export async function createDocument(request: Request, locals: App.Locals) {
 
   if (!fileUrl) {
     return fail(400, { error: 'Upload a PDF or image file before saving.' });
+  }
+  try {
+    const url = new URL(fileUrl, 'https://crimini.invalid');
+    if (!['http:', 'https:'].includes(url.protocol)) {
+      return fail(400, { error: 'Use a valid document link or upload a file.' });
+    }
+  } catch {
+    return fail(400, { error: 'Use a valid document link or upload a file.' });
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -4975,6 +4990,8 @@ export async function updateDocument(request: Request, locals: App.Locals) {
     if (!isAllowedDocumentUpload(contentType, extension)) {
       return fail(400, { error: 'Only PDF and image uploads are supported.' });
     }
+    const uploadError = await validateHrDocumentUpload(upload);
+    if (uploadError) return fail(400, { error: uploadError });
 
     if (!locals.MEDIA_BUCKET) {
       return fail(503, { error: 'Document media bucket is not configured. Use File URL for now.' });
