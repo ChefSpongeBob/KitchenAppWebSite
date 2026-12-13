@@ -23,7 +23,7 @@ WHERE bu.business_id = ? AND bu.user_id = ? AND COALESCE(bu.is_active, 1) = 1
   AND COALESCE(b.status, 'active') IN ('active', 'trialing', 'past_due', 'pending_payment')`;
 
 export async function readHrFileAuthority(db: D1, businessId: string, actor: string | null | undefined,
-  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records' | 'media' | 'media_template', targetUserId?: string) {
+  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records' | 'media' | 'media_template' | 'schedule' | 'permissions', targetUserId?: string) {
   if (!actor) return null;
   const row = await db.prepare(authoritySql).bind(businessId, actor).first<{ proof: string }>();
   if (!row) return null;
@@ -37,7 +37,7 @@ export async function readHrFileAuthority(db: D1, businessId: string, actor: str
   const has = (capability: BusinessCapability) => capabilities.includes(capability);
   const sensitive = actor === targetUserId || has('view_sensitive_employee_data') ||
     (individual.view_sensitive_employee_data !== false && state.individual.some(([key, value]) => key === 'hr_sensitive_access' && value === 1));
-  const permitted = purpose === 'media' ? sensitive : purpose === 'media_template' ? has('view_sensitive_employee_data')
+  const permitted = purpose === 'permissions' ? has('manage_permissions') : purpose === 'schedule' ? has('manage_schedule') : purpose === 'media' ? sensitive : purpose === 'media_template' ? has('view_sensitive_employee_data')
     : purpose === 'records' ? has('view_people') && sensitive
     : purpose === 'people' ? has('admin_access') && has('manage_people')
     : purpose === 'self' ? actor === targetUserId : purpose === 'send'
@@ -45,6 +45,10 @@ export async function readHrFileAuthority(db: D1, businessId: string, actor: str
       ? has('admin_access') && has('manage_hr_setup') : has('review_onboarding') && sensitive;
   return permitted
     ? { businessId, actor, proof: row.proof, role: state.role, template: state.template, capabilities } : null;
+}
+
+export function businessAuthoritySnapshotGuard(authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>) {
+  return { sql: `(${authoritySql}) IS ?`, values: [authority.businessId, authority.actor, authority.proof] };
 }
 
 export const liveHrSessionSql = `EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
@@ -57,6 +61,7 @@ export const liveHrSessionSql = `EXISTS (SELECT 1 FROM sessions s JOIN users u O
 export async function confirmHrMediaRead(db: D1, request: Request,
   authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
   options: { sessionId: string; targetUserId?: string; condition: string; values: (string | number | null)[];
+    action?: 'employee_onboarding_media_read' | 'employee_onboarding_page_read';
     metadata?: Record<string, unknown> }) {
   const guard = `(${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`;
   const values = [authority.businessId, authority.actor, authority.proof, options.sessionId, authority.actor, ...options.values];
@@ -67,8 +72,9 @@ export async function confirmHrMediaRead(db: D1, request: Request,
     }
     const result = await db.prepare(`INSERT INTO employee_sensitive_record_audit
       (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
-      SELECT ?, ?, ?, ?, 'employee_onboarding_media_read', ?, ?, ?, ? WHERE ${guard}`)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard}`)
       .bind(crypto.randomUUID(), authority.businessId, options.targetUserId, authority.actor,
+        options.action ?? 'employee_onboarding_media_read',
         await hashedAuditValue(getRequestIpAddress(request)), await hashedAuditValue(request.headers.get('user-agent')),
         JSON.stringify(options.metadata ?? {}), Math.floor(Date.now() / 1000), ...values).run();
     return result.meta?.changes ? 'saved' : 'changed';
@@ -80,16 +86,18 @@ export async function confirmHrMediaRead(db: D1, request: Request,
 
 export async function commitHrFileWrite(db: D1, request: Request,
   authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
-  options: { action: string; auditId?: string; targetUserId?: string; email?: string; condition: string; values: (string | number | null)[];
+  options: { action: string; sessionId: string | null | undefined; auditId?: string; targetUserId?: string; email?: string; condition: string; values: (string | number | null)[];
     metadata: Record<string, unknown>; writes: (auditId: string) => ReturnType<D1['prepare']>[] }) {
+  if (!options.sessionId) return 'changed';
   const id = options.auditId ?? crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
   const claim = db.prepare(`INSERT INTO account_audit_logs
     (id, business_id, actor_user_id, target_user_id, action, email_hash, ip_hash, user_agent_hash, metadata_json, created_at)
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (${authoritySql}) IS ? AND (${options.condition})`)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`)
     .bind(id, authority.businessId, authority.actor, options.targetUserId ?? null, options.action,
       await hashedAuditValue(options.email),
       await hashedAuditValue(getRequestIpAddress(request)), await hashedAuditValue(request.headers.get('user-agent')),
-      JSON.stringify(options.metadata), now, authority.businessId, authority.actor, authority.proof, ...options.values);
+      JSON.stringify(options.metadata), now, authority.businessId, authority.actor, authority.proof,
+      options.sessionId, authority.actor, ...options.values);
   try {
     const results = await db.batch([claim, ...options.writes(id)]);
     return results[0]?.meta?.changes ? 'saved' : 'changed';

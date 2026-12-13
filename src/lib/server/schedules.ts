@@ -13,6 +13,8 @@ import { getBusinessDate, getBusinessWeekStart, isCalendarDate } from '#lib/time
 import { ensureBusinessSchema } from '#lib/server/business.ts';
 import { hasBusinessCapability, normalizeBusinessRole } from '#lib/server/permissions.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
+import { businessAuthoritySnapshotGuard, liveHrSessionSql, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
+import { canRoleAccessFeature, defaultAppFeatureModes, isValidAppFeatureMode } from '#lib/features/appFeatures.ts';
 
 type DB = App.RuntimeEnv['DB'];
 
@@ -247,6 +249,42 @@ function requireScheduleManager(locals: App.Locals) {
         locals.businessCapabilities
       )
   );
+}
+
+const scheduleScopeSnapshotSql = `SELECT json_array(
+  (SELECT json_group_array(name) FROM (SELECT name FROM schedule_departments
+    WHERE business_id = ? AND is_active = 1 ORDER BY sort_order, name)),
+  (SELECT json_group_array(department) FROM (SELECT department FROM user_schedule_departments
+    WHERE business_id = ? AND user_id = ? ORDER BY department)),
+  (SELECT mode FROM app_feature_flags_business WHERE business_id = ? AND feature_key = 'scheduling')
+) AS proof`;
+
+async function scheduleWriteContext(db: DB, locals: App.Locals, businessId: string) {
+  if (!locals.sessionId) return null;
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'schedule');
+  if (!authority) return null;
+  const snapshot = await db.prepare(scheduleScopeSnapshotSql).bind(businessId, businessId, authority.actor, businessId)
+    .first<{ proof: string }>();
+  if (!snapshot) return null;
+  const [all, assigned, mode] = JSON.parse(snapshot.proof) as [string[], string[], string | null];
+  const featureMode = mode && isValidAppFeatureMode(mode) ? mode : defaultAppFeatureModes.scheduling;
+  if (!canRoleAccessFeature(featureMode, authority.role, 'scheduling', authority.template, authority.capabilities)) return null;
+  const allDepartments = all.map(value => String(value).trim()).filter(Boolean);
+  const assignedSet = new Set(assigned.map(value => String(value).trim()).filter(Boolean));
+  const allowedDepartments = normalizeBusinessRole(authority.role) === 'owner' || assignedSet.size === 0
+    ? allDepartments : allDepartments.filter(value => assignedSet.has(value));
+  const allowedSet = new Set(allowedDepartments);
+  return { authority, sessionId: locals.sessionId, scopeProof: snapshot.proof,
+    scope: { allDepartments, allowedDepartments, allowedSet,
+      hasAllAccess: allDepartments.every(value => allowedSet.has(value)) } };
+}
+
+type ScheduleWriteContext = NonNullable<Awaited<ReturnType<typeof scheduleWriteContext>>>;
+function scheduleWriteGuard(context: ScheduleWriteContext) {
+  const authority = businessAuthoritySnapshotGuard(context.authority);
+  return { sql: `${authority.sql} AND ${liveHrSessionSql} AND (${scheduleScopeSnapshotSql}) IS ?`,
+    values: [...authority.values, context.sessionId, context.authority.actor, context.authority.businessId,
+      context.authority.businessId, context.authority.actor, context.authority.businessId, context.scopeProof] };
 }
 
 export async function loadScheduleManagerDepartments(
@@ -2623,11 +2661,13 @@ async function replaceScheduleDraftWeekDataAtomic(
     updatedBy: string | null | undefined;
     now: number;
     expectedDraftVersion: number;
+    context: ScheduleWriteContext;
   }
 ) {
   const rows = dedupeShiftInsertRows(options.rows);
   const rosterUserIds = Array.from(new Set(options.rosterUserIds));
   const writeToken = crypto.randomUUID();
+  const guard = scheduleWriteGuard(options.context);
 
   const results = await db.batch([
     db
@@ -2638,9 +2678,10 @@ async function replaceScheduleDraftWeekDataAtomic(
         WHERE id = ? AND business_id = ?
           AND draft_version = ?
           AND draft_write_token IS NULL
+          AND ${guard.sql}
         `
       )
-      .bind(writeToken, options.weekId, options.businessId, options.expectedDraftVersion),
+      .bind(writeToken, options.weekId, options.businessId, options.expectedDraftVersion, ...guard.values),
     db
       .prepare(
         `
@@ -4704,6 +4745,8 @@ export async function saveScheduleWeekDraft(request: Request, locals: App.Locals
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
 
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
@@ -4726,7 +4769,7 @@ export async function saveScheduleWeekDraft(request: Request, locals: App.Locals
 
   const rows: ScheduleDraftRow[] = [];
   const rosterUserIdsFromPayload: string[] = [];
-  const departmentScope = await loadScheduleManagerDepartmentScope(db, locals, businessId);
+  const departmentScope = context.scope;
   const departments = departmentScope.allDepartments;
   const roleOptionsByDepartment = await loadScheduleRoleOptionsByDepartment(db, businessId);
   for (const entry of parsed) {
@@ -4844,7 +4887,8 @@ export async function saveScheduleWeekDraft(request: Request, locals: App.Locals
       hasAllAccess: departmentScope.hasAllAccess,
       updatedBy: locals.userId,
       now,
-      expectedDraftVersion
+      expectedDraftVersion,
+      context
     }
   );
 
@@ -4859,7 +4903,8 @@ async function saveScheduleWeekDraftFromForm(
   db: DB,
   form: FormData,
   locals: App.Locals,
-  businessId: string
+  businessId: string,
+  context: ScheduleWriteContext
 ) {
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
   if (!isCalendarDate(weekStart)) return { ok: false as const, failure: fail(400, { error: 'Select a valid schedule week.' }) };
@@ -4881,7 +4926,7 @@ async function saveScheduleWeekDraftFromForm(
 
   const rows: ScheduleDraftRow[] = [];
   const rosterUserIdsFromPayload: string[] = [];
-  const departmentScope = await loadScheduleManagerDepartmentScope(db, locals, businessId);
+  const departmentScope = context.scope;
   const departments = departmentScope.allDepartments;
   const roleOptionsByDepartment = await loadScheduleRoleOptionsByDepartment(db, businessId);
   for (const entry of parsed) {
@@ -5008,7 +5053,8 @@ async function saveScheduleWeekDraftFromForm(
       hasAllAccess: departmentScope.hasAllAccess,
       updatedBy: locals.userId,
       now,
-      expectedDraftVersion
+      expectedDraftVersion,
+      context
     }
   );
 
@@ -5274,7 +5320,9 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
-  const departmentAccess = await loadScheduleManagerDepartmentScope(db, locals, businessId);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  const departmentAccess = context.scope;
   if (departmentAccess.allowedDepartments.length === 0) return fail(403, { error: 'Scheduling department access required.' });
   const departments = departmentAccess.hasAllAccess ? null : JSON.stringify(departmentAccess.allowedDepartments);
   const form = await request.formData();
@@ -5283,7 +5331,7 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
   const payload = String(form.get('payload') ?? '').trim();
   const submittedDraftVersion = parseScheduleDraftVersion(form);
   const week = payload
-    ? await saveScheduleWeekDraftFromForm(db, form, locals, businessId)
+    ? await saveScheduleWeekDraftFromForm(db, form, locals, businessId, context)
     : await (async () => {
         const existing = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
         if (
@@ -5326,6 +5374,7 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
 
   const now = Math.floor(Date.now() / 1000);
   const publishWriteToken = crypto.randomUUID();
+  const accessGuard = scheduleWriteGuard(context);
   const publishPreparationStatements = [
     db
       .prepare(
@@ -5336,9 +5385,10 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
           AND draft_version = ?
           AND draft_write_token IS NULL
           AND (status <> 'published' OR (${difference.sql}))
+          AND ${accessGuard.sql}
         `
       )
-      .bind(publishWriteToken, week.week.id, businessId, week.week.draftVersion, ...difference.bindings),
+      .bind(publishWriteToken, week.week.id, businessId, week.week.draftVersion, ...difference.bindings, ...accessGuard.values),
     db
       .prepare(
         `
@@ -5602,6 +5652,8 @@ export async function copyPreviousScheduleWeek(request: Request, locals: App.Loc
   const businessId = requireBusinessId(locals);
 
   await ensureScheduleSchema(db);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
 
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim();
@@ -5613,7 +5665,7 @@ export async function copyPreviousScheduleWeek(request: Request, locals: App.Loc
   if (!source.week || source.shifts.length === 0) {
     return fail(400, { error: 'No previous week schedule was found to paste into this week.' });
   }
-  const departmentScope = await loadScheduleManagerDepartmentScope(db, locals, businessId);
+  const departmentScope = context.scope;
   const scopedSourceShifts = source.shifts.filter((shift) => departmentScope.allowedSet.has(shift.department));
   if (scopedSourceShifts.length === 0) {
     return fail(400, { error: 'No previous week shifts were found in your departments.' });
@@ -5673,7 +5725,8 @@ export async function copyPreviousScheduleWeek(request: Request, locals: App.Loc
       hasAllAccess: departmentScope.hasAllAccess,
       updatedBy: locals.userId,
       now,
-      expectedDraftVersion: targetWeek.draftVersion
+      expectedDraftVersion: targetWeek.draftVersion,
+      context
     }
   );
 

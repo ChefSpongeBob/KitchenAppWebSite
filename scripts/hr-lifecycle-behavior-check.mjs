@@ -8,6 +8,7 @@ function fixture() {
   for(const id of ['a','b'])insert('businesses',{id,name:id,slug:id,status:'active',created_at:now,updated_at:now});
   for(const [id,business,role] of [['owner','a','owner'],['manager','a','manager'],['employee','a','staff'],['foreign','b','owner']]) {
     insert('users',{id,email:id+'@example.invalid',email_normalized:id+'@example.invalid',created_at:now,updated_at:now});
+    insert('sessions',{id:id+'-session',user_id:id,session_token_hash:id+'-hash',created_at:now,last_seen_at:now,expires_at:now+3600});
     insert('business_users',{business_id:business,user_id:id,role,permission_template:role==='manager'?'general_manager':role,created_at:now,updated_at:now});
   }
   insert('employee_profiles',{business_id:'a',user_id:'employee',real_name:'Previous name',emergency_contact_name:'Previous contact',updated_at:now});
@@ -20,8 +21,8 @@ function fixture() {
     '#lib/server/operationalEvents.ts':{async recordOperationalEventBestEffort(db,event){events.push(event);}},
     '#lib/server/email.ts':{isEmailConfigured(){return true;},async sendEmployeeOnboardingPackageEmail(value){emails.push(value);return{sent:true};},async sendInviteEmail(){return{sent:true};}}});
   const env={DB:db,SENSITIVE_DATA_KEY:'isolated-lifecycle-encryption-only-key-value',SENSITIVE_DATA_KEY_VERSION:'fixture',APP_BASE_URL:'https://criminiops.com'};
-  const employee={DB:db,env,userId:'employee',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff',userRole:'user'};
-  const owner={...employee,userId:'owner',businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin',businessName:'a',MEDIA_BUCKET:{async put(key){objects.add(key);},async delete(keys){for(const key of Array.isArray(keys)?keys:[keys])objects.delete(key);}}};
+  const employee={DB:db,env,userId:'employee',sessionId:'employee-session',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff',userRole:'user'};
+  const owner={...employee,userId:'owner',sessionId:'owner-session',businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin',businessName:'a',MEDIA_BUCKET:{async put(key){objects.add(key);},async delete(keys){for(const key of Array.isArray(keys)?keys:[keys])objects.delete(key);}}};
   const admin=load('src/lib/server/admin.ts');
   const form=(fields={})=>formRequest({item_id:'personal',signed_name:'Fixture Employee',legal_name:'Updated name',birthday:'1990-03-04',phone:'2025550111',address_line_1:'1 Example Lane',city:'Example',state:'CO',postal_code:'80000',...fields},'/onboarding');
   const packet=(fields={})=>formRequest({package_id:'packet',...fields},'/onboarding');
@@ -31,6 +32,107 @@ function fixture() {
   return{...test, get queryCount(){return test.queryCount;},insert,load,admin,env,employee,owner,form,packet,send,clear,ready,events,emails,objects};
 }
 async function check(label,run){const t=fixture();try{await run(t);assert.deepEqual(t.sqlite.prepare('PRAGMA foreign_key_check').all(),[]);console.log('PASS '+label);}catch(error){failures.push(label);console.error('FAIL '+label+': '+error.message);}finally{t.close();}}
+await check('employee submission rejects a session revoked before the transaction',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='employee-session'");return batch(statements);};
+  assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env)).status,409);
+  assert.equal(t.sqlite.prepare("SELECT status FROM employee_onboarding_items WHERE id='personal'").get().status,'pending');
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_vault').get().n,0);
+});
+await check('manager review rejects a session revoked before the transaction',async t=>{
+  t.ready();const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return batch(statements);};
+  assert.equal((await t.admin.approveEmployeeOnboardingPackage(t.packet(),t.owner)).status,409);
+  assert.equal(t.sqlite.prepare("SELECT status FROM employee_onboarding_packages WHERE id='packet'").get().status,'submitted');
+});
+await check('onboarding page sends no data if its session is revoked before the read receipt',async t=>{
+  const prepare=t.db.prepare;t.db.prepare=sql=>{if(sql.includes('SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE'))t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='employee-session'");return prepare(sql);};
+  const page=t.load('src/routes/onboarding/+page.server.ts');
+  await assert.rejects(()=>page.load({locals:t.employee,request:new Request('https://criminiops.com/onboarding')}),error=>error.status===409);
+});
+await check('manager employee-record page sends no data if permission changes before the read receipt',async t=>{
+  const prepare=t.db.prepare;t.db.prepare=sql=>{if(sql.includes('SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE'))t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return prepare(sql);};
+  const page=t.load('src/routes/admin/users/[id]/+page.server.ts');
+  const request=new Request('https://criminiops.com/admin/users/employee?section=documents');
+  await assert.rejects(()=>page.load({locals:t.owner,params:{id:'employee'},url:new URL(request.url),request}),error=>error.status===409);
+});
+await check('HR access toggle respects the owner hierarchy and cannot grant access to oneself',async t=>{
+  const request=id=>formRequest({user_id:id});
+  assert.equal((await t.admin.toggleEmployeeHrAccess(request('employee'),t.owner)).success,true);
+  assert.equal(t.sqlite.prepare("SELECT is_enabled FROM employee_role_permissions WHERE user_id='employee' AND permission_key='hr_sensitive_access'").get().is_enabled,1);
+  assert.equal((await t.admin.toggleEmployeeHrAccess(request('employee'),t.owner)).success,true);
+  const manager={...t.owner,userId:'manager',sessionId:'manager-session',businessRole:'manager',businessPermissionTemplate:'general_manager'};
+  assert.equal((await t.admin.toggleEmployeeHrAccess(request('manager'),manager)).status,403);
+  assert.equal((await t.admin.toggleEmployeeHrAccess(request('owner'),manager)).status,400);
+});
+await check('HR access toggle cannot grant a permission the manager does not hold',async t=>{
+  t.insert('employee_role_permissions',{business_id:'a',user_id:'manager',permission_key:'view_sensitive_employee_data',is_enabled:0,updated_at:now});
+  const manager={...t.owner,userId:'manager',sessionId:'manager-session',businessRole:'manager',businessPermissionTemplate:'general_manager'};
+  assert.equal((await t.admin.toggleEmployeeHrAccess(formRequest({user_id:'employee'}),manager)).status,403);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_role_permissions WHERE user_id='employee' AND permission_key='hr_sensitive_access'").get().n,0);
+});
+await check('HR access toggle rejects revocation during the write and leaves no grant or audit',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return batch(statements);};
+  assert.equal((await t.admin.toggleEmployeeHrAccess(formRequest({user_id:'employee'}),t.owner)).status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_role_permissions WHERE user_id='employee' AND permission_key='hr_sensitive_access'").get().n,0);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_hr_access_granted'").get().n,0);
+});
+await check('position assignment never restores a removed membership',async t=>{
+  t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='employee'");
+  const result=await t.admin.updateUserBusinessPermissions(formRequest({user_id:'employee',position_id:'staff-position'}),t.owner);
+  assert.ok([400,403,409].includes(result.status));
+  assert.equal(t.sqlite.prepare("SELECT is_active FROM business_users WHERE business_id='a' AND user_id='employee'").get().is_active,0);
+});
+await check('position assignment rejects a session revoked before its commit',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return batch(statements);};
+  const result=await t.admin.updateUserBusinessPermissions(formRequest({user_id:'employee',position_id:'staff-position'}),t.owner);
+  assert.equal(result.status,409);
+  assert.equal(t.sqlite.prepare("SELECT position_id FROM business_users WHERE business_id='a' AND user_id='employee'").get().position_id,null);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='business_position_assigned'").get().n,0);
+});
+await check('capability changes reject a session revoked before their commit',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return batch(statements);};
+  const result=await t.admin.updateUserCapabilityOverrides(formRequest({user_id:'employee',capabilities:'view_sensitive_employee_data'}),t.owner);
+  assert.equal(result.status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_role_permissions WHERE business_id='a' AND user_id='employee'").get().n,0);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='business_capabilities_updated'").get().n,0);
+});
+await check('authorized position and capability changes commit their matching audit',async t=>{
+  assert.equal((await t.admin.updateUserBusinessPermissions(formRequest({user_id:'employee',position_id:'staff-position'}),t.owner)).success,true);
+  assert.equal(t.sqlite.prepare("SELECT position_id FROM business_users WHERE business_id='a' AND user_id='employee'").get().position_id,'staff-position');
+  assert.equal((await t.admin.updateUserCapabilityOverrides(formRequest({user_id:'employee',capabilities:'view_sensitive_employee_data'}),t.owner)).success,true);
+  assert.equal(t.sqlite.prepare("SELECT is_enabled FROM employee_role_permissions WHERE business_id='a' AND user_id='employee' AND permission_key='view_sensitive_employee_data'").get().is_enabled,1);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action IN ('business_position_assigned','business_capabilities_updated')").get().n,2);
+});
+for(const [label,mutation] of [
+  ['target removal',"UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='employee'"],
+  ['position permissions change',"INSERT INTO business_position_permissions (business_id,position_id,permission_key,is_enabled,updated_at) VALUES ('a','staff-position','manage_permissions',1,1)"],
+  ['actor authority change',"UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='owner'"]
+]) await check('position assignment rejects '+label+' at commit',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec(mutation);return batch(statements);};
+  assert.equal((await t.admin.updateUserBusinessPermissions(formRequest({user_id:'employee',position_id:'staff-position'}),t.owner)).status,409);
+  assert.equal(t.sqlite.prepare("SELECT position_id FROM business_users WHERE business_id='a' AND user_id='employee'").get().position_id,null);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='business_position_assigned'").get().n,0);
+});
+await check('capability changes reject a concurrently changed target',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec("UPDATE business_users SET role='owner' WHERE business_id='a' AND user_id='employee'");return batch(statements);};
+  assert.equal((await t.admin.updateUserCapabilityOverrides(formRequest({user_id:'employee',capabilities:'view_sensitive_employee_data'}),t.owner)).status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_role_permissions WHERE business_id='a' AND user_id='employee'").get().n,0);
+});
+await check('permission and position changes cannot partially commit without their audit',async t=>{
+  t.sqlite.exec("CREATE TRIGGER fixture_permission_audit_failure BEFORE INSERT ON account_audit_logs WHEN NEW.action IN ('business_position_assigned','business_capabilities_updated') BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
+  assert.equal((await t.admin.updateUserBusinessPermissions(formRequest({user_id:'employee',position_id:'staff-position'}),t.owner)).status,503);
+  assert.equal((await t.admin.updateUserCapabilityOverrides(formRequest({user_id:'employee',capabilities:'view_sensitive_employee_data'}),t.owner)).status,503);
+  assert.equal(t.sqlite.prepare("SELECT position_id FROM business_users WHERE business_id='a' AND user_id='employee'").get().position_id,null);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_role_permissions WHERE business_id='a' AND user_id='employee'").get().n,0);
+});
+await check('employment records reject impossible dates before changing retention inputs',async t=>{
+  for(const field of ['hire_date','start_date','termination_date']) {
+    const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',[field]:'2025-02-29'}),t.owner);
+    assert.equal(result.status,400);
+  }
+  const saved=t.sqlite.prepare("SELECT hire_date,start_date,termination_date FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get();
+  assert.ok(!saved.hire_date && !saved.start_date && !saved.termination_date);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,0);
+});
 await check('structured-form failure rolls profile, encrypted vault, compliance, item and audits back together',async t=>{
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_compliance_documents BEGIN SELECT RAISE(ABORT,'isolated compliance failure');END");
   assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env)).status,503);
@@ -80,7 +182,7 @@ await check('restricted readers cannot trigger personal-profile hydration writes
 });
 await check('accepted packets are never hydrated or rewritten from later profile data',async t=>{
   t.sqlite.exec("UPDATE employee_profiles SET phone='2025550111',birthday='1990-03-04',address_line_1='1 Lane',city='Example',state='CO',postal_code='80000';UPDATE employee_onboarding_packages SET status='approved',locked_at=1");
-  await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});
+  await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});
   assert.equal(t.sqlite.prepare('SELECT status FROM employee_onboarding_items').get().status,'pending');assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_vault').get().n,0);
 });
 await check('acceptance cannot approve a sensitive structured form without an encrypted record',async t=>{
@@ -125,14 +227,14 @@ await check('structured forms encrypt data and keep profile and compliance metad
   const item=t.sqlite.prepare('SELECT * FROM employee_onboarding_items').get(),vault=t.sqlite.prepare('SELECT * FROM employee_sensitive_record_vault').get();
   assert.equal(item.status,'submitted');assert.ok(!item.form_payload.includes('1 Example Lane'));assert.ok(!vault.encrypted_payload.includes('Updated name'));
   assert.equal(t.sqlite.prepare('SELECT real_name FROM employee_profiles').get().real_name,'Updated name');assert.equal(t.sqlite.prepare('SELECT status FROM employee_compliance_documents').get().status,'submitted');
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});
   assert.equal(JSON.parse(state.items[0].form_payload).legal_name,'Updated name');assert.ok(t.queryCount-before<=24,'bounded form save and authorized read');
 });
 await check('competing same-second form saves cannot silently overwrite the winner',async t=>{
   const save=name=>t.admin.submitEmployeeOnboardingItem(t.form({legal_name:name}),t.employee,t.env);
   assert.equal((await holdFirstBatch(t,()=>save('Older'),async()=>{assert.equal((await save('Winner')).success,true);})).status,409);
   assert.equal(t.sqlite.prepare('SELECT real_name FROM employee_profiles').get().real_name,'Winner');
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});assert.equal(JSON.parse(state.items[0].form_payload).legal_name,'Winner');
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});assert.equal(JSON.parse(state.items[0].form_payload).legal_name,'Winner');
 });
 await check('personal and emergency form saves do not erase each other profile columns',async t=>{
   t.insert('employee_onboarding_items',{id:'emergency',package_id:'packet',business_id:'a',user_id:'employee',item_type:'form',form_key:'emergency_contact',title:'Emergency contact',created_at:now});
@@ -144,7 +246,7 @@ await check('personal and emergency form saves do not erase each other profile c
 await check('payroll saves keep bank references encrypted without editing ordinary profile fields',async t=>{
   t.sqlite.exec("UPDATE employee_onboarding_items SET form_key='payroll_setup',title='Payroll setup'");
   assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form({worker_classification:'employee',start_date:'2026-11-01',pay_type:'hourly',direct_deposit_authorized:1,bank_name:'Fixture bank',routing_last_four:'1234',account_last_four:'5678'}),t.employee,t.env)).success,true);
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});
   assert.equal(JSON.parse(state.items[0].form_payload).bank_name,'Fixture bank');assert.equal(t.sqlite.prepare('SELECT real_name FROM employee_profiles').get().real_name,'Previous name');
 });
 await check('acknowledgement requires explicit confirmation and typed name without HR payload writes',async t=>{
@@ -189,11 +291,11 @@ await check('late snapshot failure rolls all acceptance writes and audits back',
 });
 await check('an accepted legacy packet without its snapshot never falls back to a newer vault',async t=>{
   await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env);t.sqlite.exec("UPDATE employee_onboarding_packages SET status='approved',locked_at=1");
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});assert.ok(!state.items[0].form_payload.includes('Updated name'));assert.equal(state.items[0].sensitive_redacted,true);
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});assert.ok(!state.items[0].form_payload.includes('Updated name'));assert.equal(state.items[0].sensitive_redacted,true);
 });
 await check('hydration failure is read-safe and leaves profile-backed forms pending',async t=>{
   t.sqlite.exec("UPDATE employee_profiles SET phone='2025550111',birthday='1990-03-04',address_line_1='1 Lane',city='Example',state='CO',postal_code='80000';CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_compliance_documents BEGIN SELECT RAISE(ABORT,'isolated hydration failure');END");
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});assert.equal(state.items[0].status,'pending');assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_vault').get().n,0);
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});assert.equal(state.items[0].status,'pending');assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_sensitive_record_vault').get().n,0);
 });
 for(const kind of ['submit','approve','return']) {
   await check(kind+' rejects access removed immediately before commit',async t=>{
@@ -222,7 +324,7 @@ await check('old packet IDs cannot overwrite a newer version or become the lates
   t.insert('employee_onboarding_packages',{id:'newer',business_id:'a',user_id:'employee',status:'sent',version:2,sent_at:now,updated_at:now-1});
   assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env)).status,409);
   t.ready();assert.equal((await t.admin.approveEmployeeOnboardingPackage(t.packet(),t.owner)).status,409);
-  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee'});assert.equal(state.package.id,'newer');
+  const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'employee',actorSessionId:'employee-session'});assert.equal(state.package.id,'newer');
 });
 await check('HR review denies foreign IDs and an explicitly restricted manager despite forged owner metadata',async t=>{
   t.ready();assert.equal((await t.admin.approveEmployeeOnboardingPackage(t.packet(),{...t.owner,businessId:'b',userId:'foreign'})).status,404);
@@ -272,7 +374,7 @@ await check('manager packet overview counts only current versions without losing
 for(const template of ['hr_manager','hr_consultant','consultant','contractor']) {
   await check(template+' respects its actual review and sensitive-access defaults',async t=>{
     t.ready();t.sqlite.prepare("UPDATE business_users SET role='external',permission_template=? WHERE user_id='manager'").run(template);
-    const result=await t.admin.approveEmployeeOnboardingPackage(t.packet(),{...t.owner,userId:'manager'});
+    const result=await t.admin.approveEmployeeOnboardingPackage(t.packet(),{...t.owner,userId:'manager',sessionId:'manager-session'});
     if(template==='hr_manager'||template==='hr_consultant')assert.equal(result.success,true);else assert.equal(result.status,403);
   });
 }

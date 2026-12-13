@@ -9,6 +9,7 @@ function fixture() {
   for (const id of ['a', 'b']) insert('businesses', { id, name: id, slug: id, created_at: now, updated_at: now });
   for (const [id, business, role] of [['employee','a','staff'], ['manager','a','manager'], ['owner','a','owner'], ['foreign','b','owner']]) {
     insert('users', { id, email: id+'@example.invalid', email_normalized: id+'@example.invalid', created_at: now, updated_at: now });
+    insert('sessions', { id: id+'-session', user_id: id, session_token_hash: id+'-hash', created_at: now, last_seen_at: now, expires_at: now+3600 });
     insert('business_users', { business_id: business, user_id: id, role, permission_template: role==='manager'?'general_manager':role, created_at: now, updated_at: now });
   }
   insert('employee_onboarding_packages', { id:'packet', business_id:'a', user_id:'employee', status:'in_progress', sent_at:now, updated_at:now });
@@ -20,7 +21,7 @@ function fixture() {
     '#lib/server/operationalEvents.ts':{async recordOperationalEventBestEffort(){}}});
   const admin=load('src/lib/server/admin.ts');
   const locals={DB:db,env:{DB:db,SENSITIVE_DATA_KEY:'isolated-hr-packet-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},
-    MEDIA_BUCKET:bucket,businessId:'a',userId:'employee',businessRole:'staff',userRole:'user'};
+    MEDIA_BUCKET:bucket,businessId:'a',userId:'employee',sessionId:'employee-session',businessRole:'staff',userRole:'user'};
   function request(fields={},upload=true) {
     const form=new FormData();for(const [key,value] of Object.entries({item_id:'document',official_form_confirmed:'1',signed_name:'Example Employee',...fields}))form.set(key,value);
     if(upload)form.set('file',pdfFile('new.pdf'));

@@ -1,6 +1,8 @@
 import type { Actions, PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 import { listEmployeeHrPackets, readEmployeeHrPacket, hrRecordPageOffset } from '#lib/server/hrPacketRecords.ts';
+import { confirmHrMediaRead, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
+import { i9RetentionGuide } from '#lib/server/i9Retention.ts';
 import { featureAccessForLocals } from '#lib/server/featureAccess.ts';
 import {
 	approveEmployeeOnboardingPackage,
@@ -107,6 +109,11 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		locals.businessPermissionTemplate,
 		locals.businessCapabilities
 	);
+	const sensitiveAuthority = canReadSensitiveProfile
+		? await readHrFileAuthority(db, businessId, locals.userId, 'media', employee.id) : null;
+	if (canReadSensitiveProfile && (!sensitiveAuthority || !locals.sessionId)) {
+		throw error(403, 'Employee record access required.');
+	}
 
 	const requestedSection = (url.searchParams.get('section') ?? 'profile').trim() as EmployeeSection;
 	let activeSection: EmployeeSection = employeeSections.includes(requestedSection)
@@ -169,6 +176,7 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 			? loadEmployeeOnboarding(db, employee.id, businessId, {
 					env: locals.env,
 					actorUserId: locals.userId,
+					actorSessionId: locals.sessionId,
 					actorBusinessRole: locals.businessRole,
 					actorPermissionTemplate: locals.businessPermissionTemplate,
 					actorCapabilities: locals.businessCapabilities,
@@ -197,6 +205,14 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 			? 'This record or your access changed. Refresh to continue.' : 'HR record unavailable.');
 		packetRecord = result;
 	}
+	if (sensitiveAuthority && locals.sessionId) {
+		const access = await confirmHrMediaRead(db, request, sensitiveAuthority, {
+			sessionId: locals.sessionId, targetUserId: employee.id, action: 'employee_onboarding_page_read',
+			condition: 'EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)',
+			values: [businessId, employee.id], metadata: { view: 'employee_record', section: activeSection }
+		});
+		if (access !== 'saved') throw error(access === 'changed' ? 409 : 503, 'Employee record access changed or is unavailable.');
+	}
 	return {
 		packetRecords,
 		packetRecord,
@@ -206,6 +222,7 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		employee,
 		profile,
 		employment,
+		i9Retention: i9RetentionGuide(employment),
 		onboarding,
 		hrPos:
 			hrPos && !canReadSensitiveProfile

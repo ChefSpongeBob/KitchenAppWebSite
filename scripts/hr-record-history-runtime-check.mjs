@@ -53,7 +53,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     if(path==='/submit') {
       const body=new FormData();for(const [k,v] of Object.entries({item_id:'item',signed_name:'Corrected signer',official_form_confirmed:'1'}))body.set(k,v);
       body.set('file',pdfFile('corrected.pdf'));
-      const result=await submitEmployeeOnboardingItem(new Request(request.url,{method:'POST',body}),{...locals,userId:'employee',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff'},env);
+      const result=await submitEmployeeOnboardingItem(new Request(request.url,{method:'POST',body}),{...locals,userId:'employee',sessionId:'employee-session',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff'},env);
       return Response.json({status:result.status||200,success:result.success||false});
     }
     if(path==='/read') {

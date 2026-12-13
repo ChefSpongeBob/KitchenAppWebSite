@@ -15,7 +15,7 @@ const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), sourcefile: 'schedule-runtime-fixture.ts', contents: `
   import { saveScheduleWeekDraft, publishScheduleWeek, saveUserScheduleAvailability, approveScheduleAvailabilityRequest,
     offerScheduleShift, requestScheduleShiftOffer, approveScheduleShiftOffer } from './src/lib/server/schedules.ts';
-  let ready = false;
+  let ready = false, pauseNext = false, waiting = false;
   export default { async fetch(request, env) {
     const db = env.DB;
     if (!ready) {
@@ -24,6 +24,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
       await db.prepare("INSERT INTO businesses (id,name,slug,time_zone,created_at,updated_at) VALUES ('a','Fixture','fixture','America/Los_Angeles',?,?)").bind(now,now).run();
       for (const [name,role,department] of [['owner','owner',null],['manager','manager','Kitchen'],['alice','staff','Kitchen'],['bob','staff','Kitchen'],['service','staff','Service']]) {
         await db.prepare('INSERT INTO users (id,email,email_normalized,created_at,updated_at) VALUES (?,?,?,?,?)').bind(name,name+'@example.invalid',name+'@example.invalid',now,now).run();
+        await db.prepare('INSERT INTO sessions (id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES (?,?,?,?,?,?)').bind(name+'-session',name,name+'-hash',now,now,now+3600).run();
         await db.prepare('INSERT INTO business_users (business_id,user_id,role,permission_template,created_at,updated_at) VALUES (?,?,?,?,?,?)').bind('a',name,role,role==='manager'?'general_manager':role,now,now).run();
         if (department) await db.prepare('INSERT INTO user_schedule_departments (business_id,user_id,department,updated_at) VALUES (?,?,?,?)').bind('a',name,department,now).run();
       }
@@ -34,6 +35,11 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
       ready = true;
     }
     const body = await request.json();
+    if (body.operation === 'pause') { pauseNext=true; return Response.json({ok:true}); }
+    if (body.operation === 'waiting') return Response.json({waiting});
+    if (body.operation === 'release') { waiting=false; return Response.json({ok:true}); }
+    if (body.operation === 'revoke') { await db.exec("UPDATE sessions SET revoked_at=1 WHERE id='manager-session'; UPDATE business_users SET is_active=0 WHERE user_id='manager'"); return Response.json({ok:true}); }
+    if (body.operation === 'restore') { await db.exec("UPDATE sessions SET revoked_at=NULL WHERE id='manager-session'; UPDATE business_users SET is_active=1 WHERE user_id='manager'"); return Response.json({ok:true}); }
     if (body.operation === 'inspect') return Response.json({
       live:(await db.prepare('SELECT department,start_time,user_id FROM schedule_shifts ORDER BY department').all()).results,
       draft:(await db.prepare('SELECT department,start_time FROM schedule_draft_shifts ORDER BY department').all()).results,
@@ -47,7 +53,11 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     if (body.operation === 'fail-transfer') await db.exec("CREATE TRIGGER fixture_fail_history BEFORE INSERT ON schedule_publish_history BEGIN SELECT RAISE(ABORT,'fixture approval rollback'); END");
     const name = body.actor ?? 'owner';
     const role = name === 'owner' ? 'owner' : name === 'manager' ? 'manager' : 'staff';
-    const locals = {DB:db,env,businessId:'a',userId:name,businessRole:role,businessPermissionTemplate:role==='manager'?'general_manager':role,businessTimeZone:'America/Los_Angeles'};
+    const actionDb = {prepare:(...args)=>db.prepare(...args),async batch(statements){
+      if(pauseNext){pauseNext=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('pause timeout');}
+      return db.batch(statements);
+    }};
+    const locals = {DB:actionDb,env,businessId:'a',userId:name,sessionId:name+'-session',businessRole:role,businessPermissionTemplate:role==='manager'?'general_manager':role,businessTimeZone:'America/Los_Angeles'};
     const form = new Request('https://fixture.example.invalid/admin/schedule',{method:'POST',body:new URLSearchParams(body.fields ?? {})});
     try {
       const result = body.operation === 'save' ? await saveScheduleWeekDraft(form,locals)
@@ -59,7 +69,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
         : await approveScheduleAvailabilityRequest(form,locals);
       return Response.json(result);
     } catch { return Response.json({error:'isolated transaction failure'},{status:500}); }
-  }};` }, bundle: true, format: 'esm', platform: 'browser', target: 'es2022', write: false,
+  }};` }, bundle: true, format: 'esm', platform: 'browser', target: 'es2022', write: false, external: ['node:crypto'],
   plugins: [{ name: 'production-environment', setup(build) {
     build.onResolve({ filter: /^\$app\/env$/ }, () => ({ path: 'environment', namespace: 'fixture' }));
     build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const dev=false;export const building=false;export const browser=false;' }));
@@ -82,6 +92,11 @@ const fields = { week_start: '2026-11-02', draft_version: '0', payload: JSON.str
 try {
   assert.equal((await action('save', fields)).success, true);
   const publish = { week_start: fields.week_start, draft_version: '1' };
+  await action('pause'); const inFlight=action('publish',publish,'manager'); inFlight.catch(()=>{});
+  let paused=false;for(let i=0;i<100&&!paused;i++){paused=(await action('waiting')).waiting;if(!paused)await new Promise(resolve=>setTimeout(resolve,10));}
+  assert.equal(paused,true);try{await action('revoke');}finally{await action('release');}
+  assert.equal((await inFlight).status,409);await action('restore');
+  assert.equal((await inspect()).history,0);
   const partial = await action('publish', publish, 'manager');
   assert.equal(partial.success, true); assert.equal(partial.hasUnpublishedChanges, true);
   assert.equal((await inspect()).live.length, 1);

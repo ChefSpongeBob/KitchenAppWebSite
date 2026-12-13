@@ -14,7 +14,8 @@ const FILE_TYPES: Record<string, string> = {
 	'image/png': 'png',
 	'image/webp': 'webp',
 	'image/gif': 'gif',
-	'text/csv': 'csv'
+	'text/csv': 'csv',
+	'application/zip': 'zip'
 };
 
 export function nativeDownloadUrl(value: string, localAddress: string) {
@@ -26,7 +27,7 @@ export function nativeDownloadUrl(value: string, localAddress: string) {
 		if (url.username || url.password) return null;
 		if (!url.pathname.startsWith('/api/documents/media/') &&
 			!/^\/reports\/(lists|schedule|requests|onboarding|waste|temperature)\.csv$/.test(url.pathname) &&
-			!/^\/admin\/users\/[a-zA-Z0-9_-]{1,128}\/packet\.csv$/.test(url.pathname)) return null;
+			!/^\/admin\/users\/[a-zA-Z0-9_-]{1,128}\/(packet\.csv|i9-records\.zip)$/.test(url.pathname)) return null;
 		url.hash = '';
 		return new URL(url.pathname + url.search, SERVER_ORIGIN);
 	} catch {

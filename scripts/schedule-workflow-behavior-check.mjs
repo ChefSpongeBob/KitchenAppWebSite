@@ -32,13 +32,14 @@ async function check(label, work) {
         const userId = business + '-' + name;
         const role = name === 'owner' ? 'owner' : name === 'manager' ? 'manager' : 'staff';
         insert('users', { id: userId, email: userId + '@example.invalid', email_normalized: userId + '@example.invalid', display_name: userId, created_at: now, updated_at: now });
+        insert('sessions', { id: userId+'-session', user_id: userId, session_token_hash: userId+'-hash', created_at: now, last_seen_at: now, expires_at: now+3600 });
         insert('business_users', { business_id: business, user_id: userId, role, permission_template: role === 'manager' ? 'general_manager' : role, created_at: now, updated_at: now });
         if (name !== 'owner') insert('user_schedule_departments', { business_id: business, user_id: userId, department: name === 'service' ? 'Service' : 'Kitchen', updated_at: now });
       }
     }
     const schedules = load('src/lib/server/schedules.ts');
     const locals = (name = 'owner', businessId = 'a', database = db) => ({ DB: database, env: { DB: database },
-      businessId, userId: businessId + '-' + name, userRole: ['owner', 'manager'].includes(name) ? 'admin' : 'user',
+      businessId, userId: businessId + '-' + name, sessionId: businessId+'-'+name+'-session', userRole: ['owner', 'manager'].includes(name) ? 'admin' : 'user',
       businessRole: name === 'owner' ? 'owner' : name === 'manager' ? 'manager' : 'staff',
       businessPermissionTemplate: name === 'owner' ? 'owner' : name === 'manager' ? 'general_manager' : 'staff' });
     const shift = (extra = {}) => ({ id: 'fixture-shift', userId: 'a-alice', department: 'Kitchen', role: 'Team',
@@ -69,6 +70,27 @@ function gateReads(db, matches) {
     return statement;
   } };
 }
+
+for (const [label, change] of [
+  ['session', "UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'"],
+  ['membership', "UPDATE business_users SET is_active=0 WHERE user_id='a-manager' AND business_id='a'"],
+  ['permission', "INSERT INTO employee_role_permissions(business_id,user_id,permission_key,is_enabled,updated_at) VALUES('a','a-manager','manage_schedule',0,1)"],
+  ['feature switch', "INSERT INTO app_feature_flags_business(business_id,feature_key,mode,updated_at) VALUES('a','scheduling','off',1)"],
+  ['department scope', "DELETE FROM user_schedule_departments WHERE business_id='a' AND user_id='a-manager' AND department='Kitchen'"]
+]) await check('draft save rejects changed '+label+' at commit', async ({ db, save, shift, locals, sqlite }) => {
+  const original=await save([shift()],0);assert.equal(original.success,true);
+  const before=sqlite.prepare('SELECT * FROM schedule_draft_shifts').all();
+  const batch=db.batch;let changed=false;db.batch=async statements=>{if(!changed){changed=true;sqlite.exec(change);}return batch(statements);};
+  const result=await save([shift({startTime:'10:00'})],original.draftVersion,locals('manager'));
+  assert.equal(changed,true);assert.equal(result.status,409);assert.deepEqual(sqlite.prepare('SELECT * FROM schedule_draft_shifts').all(),before);
+});
+await check('publication cannot commit after manager membership and session revocation', async ({ db, save, publish, shift, locals, sqlite, events }) => {
+  const saved=await save([shift()],0);assert.equal(saved.success,true);
+  const batch=db.batch;let changed=false;db.batch=async statements=>{if(!changed){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}return batch(statements);};
+  const result=await publish(undefined,saved.draftVersion,locals('manager'));
+  assert.equal(changed,true);assert.equal(result.status,409);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM schedule_publish_history').get().n,0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM schedule_shifts').get().n,0);assert.equal(events.length,0);
+});
 
 await check('concurrent first saves create one week and return a conflict instead of a SQL error', async ({ db, locals, save, shift, sqlite }) => {
   const racing = gateReads(db, sql => sql.includes('SELECT id, week_start, status, published_at, updated_at,') && sql.includes('FROM schedule_weeks'));

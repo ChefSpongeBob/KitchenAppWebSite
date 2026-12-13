@@ -95,7 +95,8 @@ async function measure(label, work, maxQueries, maxBytes) {
 }
 try {
   await seed('target');
-  const locals = { DB: db, env: { DB: db }, userId: 'target-user-0', userRole: 'admin', businessId: 'target', businessRole: 'owner', businessPermissionTemplate: 'owner' };
+  insert('sessions', {id:'target-session',user_id:'target-user-0',session_token_hash:'target-hash',created_at:now,last_seen_at:now,expires_at:now+3600});
+  const locals = { DB: db, env: { DB: db }, userId: 'target-user-0', sessionId:'target-session', userRole: 'admin', businessId: 'target', businessRole: 'owner', businessPermissionTemplate: 'owner' };
   const creator = load('src/routes/admin/creator/+page.server.ts');
   const creatorBefore = await measure('creator', () => creator.load({ locals, url: new URL('https://criminiops.com/admin/creator') }), 20, 200000);
   for (let index = 0; index < 19; index++) await seed(`other-${index}`);
@@ -104,7 +105,7 @@ try {
   assert.equal(creatorBefore.queries.length, creatorAfter.queries.length);
   assert.deepEqual(creatorAfter.value, creatorBefore.value, 'Adding 19 unrelated tenants cannot grow this workspace response');
   await measure('people', () => load('src/routes/admin/users/+page.server.ts').load({ locals, url: new URL('https://criminiops.com/admin/users?view=team') }), 20, 100000);
-  await measure('employee-record', () => load('src/routes/admin/users/[id]/+page.server.ts').load({ locals, params: { id: 'target-user-1' }, url: new URL('https://criminiops.com/admin/users/target-user-1') }), 30, 30000);
+  await measure('employee-record', () => load('src/routes/admin/users/[id]/+page.server.ts').load({ locals, params: { id: 'target-user-1' }, url: new URL('https://criminiops.com/admin/users/target-user-1'), request: new Request('https://criminiops.com/admin/users/target-user-1') }), 30, 30000);
   await measure('settings', () => load('src/routes/settings/+page.server.ts').load({ locals, url: new URL('https://criminiops.com/settings'), cookies: { get() {} } }), 15, 10000);
   const docs = await measure('docs', () => load('src/routes/docs/+page.server.ts').load({ locals }), 5, 20000);
   assert.equal(docs.value.docs.length, 60);

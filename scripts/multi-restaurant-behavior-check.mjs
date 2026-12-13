@@ -155,13 +155,14 @@ await check('actual registration handler routes existing-account acceptance with
 });
 
 await check('the actual manager invitation sender accepts an existing identity and its tenant position reaches the new membership', async t => {
+  t.insert('sessions', {id:'other-session',user_id:'other',session_token_hash:'other-fixture-hash',created_at:now,last_seen_at:now,expires_at:now+3600});
   const business=t.load('src/lib/server/business.ts');
   await business.ensureDefaultBusinessPositions(t.db,'b','other');
   const position=t.sqlite.prepare("SELECT id FROM business_positions WHERE business_id='b' AND account_type='staff' AND is_active=1 LIMIT 1").get();
   assert.ok(position);
   const admin=t.load('src/lib/server/admin.ts');
   const result=await admin.createUserInvite(formRequest({email:'shared@example.invalid',position_id:position.id,onboarding_required:'1'},'/admin/onboarding'),
-    {...t.locals,userId:'other',userRole:'admin',businessId:'b',businessRole:'owner',businessPermissionTemplate:'owner'},'https://criminiops.com',t.env);
+    {...t.locals,userId:'other',sessionId:'other-session',userRole:'admin',businessId:'b',businessRole:'owner',businessPermissionTemplate:'owner'},'https://criminiops.com',t.env);
   assert.equal(result.success,true);
   const invitation=t.sqlite.prepare("SELECT invite_code FROM business_invites WHERE business_id='b' AND position_id=?").get(position.id);
   await assert.rejects(t.accept({}, {...t.fields,invite_code:invitation.invite_code}),{location:'/register/welcome?onboarding=1'});

@@ -32,7 +32,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
           },
           async writeFile(options) {
             assert.equal(options.directory, 'CACHE');
-            assert.match(options.path, /^crimini-exports\/[a-zA-Z0-9 _-]+\.(csv|pdf|jpg|png|gif|webp)$/);
+            assert.match(options.path, /^crimini-exports\/[a-zA-Z0-9 _-]+\.(csv|pdf|jpg|png|gif|webp|zip)$/);
             if (writeFailure) throw Error('private native filesystem failure');
             writes.push(options);
             files.set(options.path, options.data);
@@ -77,7 +77,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
 
 const policy = fixture({ native: false });
 assert.equal(policy.listeners.size, 0, 'Ordinary browsers retain their existing behavior');
-for (const href of ['/reports/waste.csv', '/reports/schedule.csv?publish_id=x', '/api/documents/media/tenant/private.pdf', '/admin/users/employee/packet.csv?packet=approved-record']) {
+for (const href of ['/reports/waste.csv', '/reports/schedule.csv?publish_id=x', '/api/documents/media/tenant/private.pdf', '/admin/users/employee/packet.csv?packet=approved-record', '/admin/users/employee/i9-records.zip?document=one']) {
   assert.equal(policy.nativeDownloadUrl(href, 'https://localhost').origin, 'https://criminiops.com');
   assert.equal(policy.nativeDownloadUrl(href, 'capacitor://localhost').origin, 'https://criminiops.com');
 }
@@ -110,6 +110,15 @@ for (const origin of ['https://localhost', 'capacitor://localhost', 'https://cri
   f.dispose(); await flush(); assert.equal(f.files.size, 0);
 }
 console.log('PASS native exports: Android/iOS URLs, query scope, session/restaurant headers, exact bytes, private file URI and teardown cleanup');
+
+{
+  const f = fixture(); f.reply(new Response('synthetic zip', { headers: { 'content-type': 'application/zip' } }));
+  f.click('/admin/users/employee/i9-records.zip?document=one'); await flush();
+  assert.equal(f.requests[0].options.headers['x-crimini-workspace'], 'restaurant-a');
+  assert.equal(Buffer.from(f.writes[0].data, 'base64').toString(), 'synthetic zip');
+  assert.match(f.shares[0].files[0], /\.zip$/); f.dispose(); await flush(); assert.equal(f.files.size, 0);
+  console.log('PASS native I-9 export uses the private share cache and cleans up');
+}
 
 for (const [label, response] of [
   ['permission denial', () => new Response('private', { status: 403 })],

@@ -17,6 +17,7 @@ function insert(table, row) {
 for (const id of ['a', 'b']) {
   insert('businesses', { id, name: `Test ${id}`, slug: `test-${id}`, plan_tier: 'large', created_at: now, updated_at: now });
   insert('users', { id: `owner-${id}`, email: `owner-${id}@example.invalid`, email_normalized: `owner-${id}@example.invalid`, display_name: 'Same owner name', created_at: now, updated_at: now });
+  insert('sessions', { id: `owner-${id}-session`, user_id: `owner-${id}`, session_token_hash: `owner-${id}-hash`, created_at: now, last_seen_at: now, expires_at: now+3600 });
   insert('business_users', { business_id: id, user_id: `owner-${id}`, role: 'owner', permission_template: 'owner', created_at: now, updated_at: now });
   insert('business_trials', { business_id: id, owner_user_id: `owner-${id}`, status: 'active', trial_started_at: now, trial_ends_at: now, created_at: now, updated_at: now });
   insert('schedule_departments', { id: `dept-${id}`, name: 'Kitchen', business_id: id, created_at: now, updated_at: now });
@@ -24,7 +25,7 @@ for (const id of ['a', 'b']) {
   insert('user_schedule_departments', { business_id: id, user_id: `owner-${id}`, department: 'Kitchen', updated_at: now });
 }
 const schedules = load('src/lib/server/schedules.ts');
-const locals = { DB: db, userId: 'owner-a', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner' };
+const locals = { DB: db, userId: 'owner-a', sessionId: 'owner-a-session', businessId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner' };
 const weekStart = '2026-10-26';
 const shift = { id: 'test-shift-a', shiftDate: weekStart, userId: 'owner-a', department: 'Kitchen', role: 'Cook', startTime: '09:00', endLabel: '17:00', notes: '', breakMinutes: 30 };
 const request = (rows, version, extra = {}) => formRequest({ week_start: weekStart, payload: JSON.stringify(rows), ...(version === undefined ? {} : { draft_version: version }), ...extra });
@@ -57,7 +58,7 @@ try {
   assert.equal(staffWrite.status, 403);
   assert.equal(emitted.filter(e => e.eventType === 'schedule.published').length, 1);
   const direct = await schedules.publishScheduleWeek(request([{ ...shift, id: 'test-shift-b', userId: 'owner-b' }], 0),
-    { ...locals, userId: 'owner-b', businessId: 'b' });
+    { ...locals, userId: 'owner-b', sessionId: 'owner-b-session', businessId: 'b' });
   assert.equal(direct.success, true, JSON.stringify(direct));
   assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM schedule_weeks WHERE business_id='b'").get().n, 1);
   sqlite.exec("CREATE TRIGGER test_publish_rollback BEFORE INSERT ON schedule_publish_history BEGIN SELECT RAISE(ABORT,'publish test rollback'); END;");

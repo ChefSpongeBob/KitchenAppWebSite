@@ -74,12 +74,13 @@ export async function readEmployeeHrPacket(locals: App.Locals, request: Request,
   const before = await db.prepare(packetProofSql).bind(businessId, userId, packageId).first<{ proof: string }>();
   if (!before) return { status: 404 as const };
   const packet = await loadEmployeeOnboarding(db, userId, businessId, { env: locals.env,
-    actorUserId: locals.userId, packageId });
+    actorUserId: locals.userId, actorSessionId: locals.sessionId, packageId });
   const corrections = await listHrRevisions(db, businessId, userId, packageId, offset);
   const selected = revisionId ? await loadHrRevision(db, locals.env, businessId, userId, packageId, revisionId) : null;
   if (revisionId && !selected) return { status: 404 as const };
   const activity = await packetActivity(db, businessId, userId, packageId, offset);
   const outcome = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId,
     action: exporting ? 'employee_hr_packet_summary_exported' : 'employee_hr_packet_record_read', targetUserId: userId,
     metadata: { packageId, revisionId: revisionId ?? null, offset },
     condition: `(SELECT proof FROM (${packetProofSql})) IS ? AND ${liveHrSessionSql}`,

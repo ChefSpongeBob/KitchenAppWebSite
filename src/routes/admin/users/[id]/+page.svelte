@@ -168,6 +168,7 @@
 		employee: Employee;
 		profile: EmployeeProfile;
 		employment: EmploymentRecord;
+		i9Retention: { kind: 'current' | 'unknown' | 'minimum'; until: string | null };
 		onboarding: {
 			package: EmployeeOnboardingPackage | null;
 			items: EmployeeOnboardingItem[];
@@ -854,6 +855,10 @@
 						</form>
 					</details>
 				{/if}
+				{#if data.hrPos.complianceDocuments.some((doc) => doc.document_type === 'i9_direct')}
+					<p class="section-note">I-9 retention: {#if data.i9Retention.kind === 'current'}retain throughout employment{:else if data.i9Retention.kind === 'minimum'}federal minimum through {formatEmploymentDate(data.i9Retention.until ?? '')}{:else}check employment start and end dates{/if}. Other rules or holds may require longer retention.</p>
+					<a href={`/admin/users/${encodeURIComponent(data.employee.id)}/i9-records.zip`}>Download saved I-9 PDFs and selected activity</a>
+				{/if}
 				<div class="record-list">
 					{#each data.hrPos.complianceDocuments as document}<div class="record-row">
 							<div>
@@ -864,6 +869,7 @@
 								>
 							</div>
 							{#if document.file_url}<a href={document.file_url} target="_blank">View</a>{/if}
+							{#if document.file_url && document.document_type === 'i9_direct'}<a href={`/admin/users/${encodeURIComponent(data.employee.id)}/i9-records.zip?document=${encodeURIComponent(document.id)}`}>Download</a>{/if}
 						</div>{:else}<p class="section-note">No employment documents.</p>{/each}
 				</div>
 			</section>

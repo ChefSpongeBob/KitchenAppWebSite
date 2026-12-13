@@ -173,7 +173,7 @@ await check('I-9 explicit sensitive denial beats an obsolete grant and forged ca
   assert.equal((await t.admin.verifyEmployeeI9(t.verify(), t.locals)).status, 403); assert.equal(t.objects.size, 3);
 });
 await check('I-9 accepts an explicitly authorized manager and saves all copies and both audits together', async t => {
-  t.locals.userId = 'manager'; t.locals.businessRole = 'manager'; t.locals.businessPermissionTemplate = 'general_manager';
+  t.locals.userId = 'manager'; t.locals.sessionId = 'manager-session'; t.locals.businessRole = 'manager'; t.locals.businessPermissionTemplate = 'general_manager';
   t.insert('employee_role_permissions', { business_id:'a',user_id:'manager',permission_key:'view_sensitive_employee_data',is_enabled:1,updated_at:now });
   const before = t.queryCount;
   assert.equal((await t.admin.verifyEmployeeI9(t.verify({}, [pdf('copy-a.pdf'),pdf('copy-b.pdf')]), t.locals)).success, true);

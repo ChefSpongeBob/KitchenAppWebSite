@@ -24,6 +24,7 @@ try {
     insert('business_users', { business_id: business, user_id: id, role, permission_template: template, created_at: now, updated_at: now });
     insert('user_preferences', { user_id: id, email_updates: 1, email_updates_consented_at: now, updated_at: now });
   }
+  insert('sessions', { id: 'owner-session', user_id: 'owner', session_token_hash: 'owner-session-hash', created_at: now, last_seen_at: now, expires_at: now + 3600 });
   insert('business_positions', { id: 'reviewer-position', business_id: 'a', name: 'Review access', account_type: 'external', base_template: 'external', created_at: now, updated_at: now });
   sqlite.exec("UPDATE business_users SET position_id='reviewer-position' WHERE user_id='position-user'");
   await event(); await events.processOperationalEvents(db, { env, now });
@@ -77,7 +78,7 @@ try {
   clear();
   const admin = load('src/lib/server/admin.ts');
   const result = await admin.sendEmployeeOnboardingPackage(formRequest({ user_id: 'employee' }), {
-    DB: db, env, userId: 'owner', userRole: 'admin', businessId: 'a', businessName: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner'
+    DB: db, env, userId: 'owner', sessionId: 'owner-session', userRole: 'admin', businessId: 'a', businessName: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner'
   }, 'https://criminiops.com', env);
   assert.equal(result.success, true); assert.equal(sent.length, 1);
   assert.equal((await events.processOperationalEvents(db, { env, now: Math.floor(Date.now() / 1000) + 1 })).skipped, 1);
@@ -87,7 +88,7 @@ try {
   sqlite.exec("UPDATE employee_onboarding_packages SET status='approved' WHERE business_id='a' AND user_id='employee'");
   globalThis.fetch = async () => Response.json({ message: 'Temporary provider outage' }, { status: 503 });
   const fallback = await admin.sendEmployeeOnboardingPackage(formRequest({ user_id: 'employee' }), {
-    DB: db, env, userId: 'owner', userRole: 'admin', businessId: 'a', businessName: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner'
+    DB: db, env, userId: 'owner', sessionId: 'owner-session', userRole: 'admin', businessId: 'a', businessName: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner'
   }, 'https://criminiops.com', env);
   assert.equal(fallback.success, true);
   assert.equal(JSON.parse(sqlite.prepare('SELECT payload_json FROM operational_events').get().payload_json).emailSentDirectly, false);

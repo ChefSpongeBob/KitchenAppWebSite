@@ -19,7 +19,7 @@ const creator = load('src/routes/admin/creator/+page.server.ts');
 const media = load('src/routes/api/documents/media/[...key]/+server.ts');
 const bucketReads = [];
 const bucket = { async get(key) { bucketReads.push(key); return { body: 'file', httpMetadata: { contentType: 'application/pdf' }, httpEtag: 'test' }; } };
-const locals = async (business = 'a', role = 'owner') => ({ DB: db, env: { DB: db, DOC_MEDIA: bucket }, userId: `owner-${business}`, userRole: 'admin',
+const locals = async (business = 'a', role = 'owner') => ({ DB: db, env: { DB: db, DOC_MEDIA: bucket }, userId: `owner-${business}`, sessionId: `permission-session-${business}`, userRole: 'admin',
   businessId: business, businessRole: role, businessPermissionTemplate: role, featureModes: await features.loadAppFeatureModes(db, business) });
 async function setModes(modes, business = 'a') { await features.saveAppFeatureModes(db, modes, null, business); }
 async function forbidden(action) { await assert.rejects(action, error => error.status === 403); }
@@ -30,6 +30,7 @@ try {
   for (const business of ['a', 'b']) {
     insert('businesses', { id: business, name: business, slug: business, created_at: now, updated_at: now });
     insert('users', { id: `owner-${business}`, email: `${business}@example.invalid`, email_normalized: `${business}@example.invalid`, created_at: now, updated_at: now });
+    insert('sessions', { id: `permission-session-${business}`, user_id: `owner-${business}`, session_token_hash: `permission-hash-${business}`, created_at: now, last_seen_at: now, expires_at: now + 3600 });
     insert('business_users', { business_id: business, user_id: `owner-${business}`, role: 'owner', permission_template: 'owner', created_at: now, updated_at: now });
     insert('business_trials', { business_id: business, owner_user_id: `owner-${business}`, status: 'active', trial_started_at: now, trial_ends_at: now, created_at: now, updated_at: now });
     insert('recipes', { id: business === 'a' ? 1 : 2, business_id: business, title: `Recipe ${business}`, category: 'Kitchen', ingredients: 'recipe secret', instructions: 'Recipe steps' });

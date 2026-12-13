@@ -1,0 +1,99 @@
+import { strToU8, zipSync } from 'fflate/browser';
+import { csvEscape } from '#lib/server/csv.ts';
+import { commitHrFileWrite, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
+
+type DB = App.RuntimeEnv['DB'];
+type DocumentRow = [string, string, string, number | null, number, number];
+type AuditRow = [string, string, string | null, string | null, number, string];
+const MAX_DOCUMENTS = 50;
+const MAX_AUDIT = 2000;
+const MAX_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const documentProof = `SELECT json_group_array(json_array(id,file_url,file_name,submitted_at,created_at,updated_at)) AS proof
+  FROM (SELECT id,file_url,file_name,submitted_at,created_at,updated_at FROM employee_compliance_documents
+    WHERE business_id = ? AND user_id = ? AND document_type = 'i9_direct' AND onboarding_item_id IS NULL
+      AND (? IS NULL OR id = ?) ORDER BY created_at,id LIMIT 51)`;
+const auditProof = `SELECT json_group_array(json_array(id,action,actor_user_id,actor_name,created_at,metadata_json)) AS proof FROM (
+  SELECT a.id,a.action,a.actor_user_id,u.display_name AS actor_name,a.created_at,a.metadata_json
+  FROM employee_sensitive_record_audit a LEFT JOIN users u ON u.id = a.actor_user_id
+  WHERE a.business_id = ? AND a.user_id = ? AND (a.action IN ('employee_i9_direct_uploaded','employee_i9_records_exported')
+    OR (a.action = 'employee_onboarding_media_read' AND json_extract(CASE WHEN json_valid(a.metadata_json)
+      THEN a.metadata_json ELSE '{}' END, '$.recordKind') = 'direct_i9')
+    OR (a.action = 'employee_onboarding_page_read' AND json_extract(CASE WHEN json_valid(a.metadata_json)
+      THEN a.metadata_json ELSE '{}' END, '$.view') = 'employee_record' AND json_extract(CASE WHEN json_valid(a.metadata_json)
+      THEN a.metadata_json ELSE '{}' END, '$.section') = 'documents'))
+  ORDER BY a.created_at,a.id LIMIT 2001)`;
+const csv = (rows: unknown[][]) => '\uFEFF' + rows.map(row => row.map(csvEscape).join(',')).join('\r\n') + '\r\n';
+const timestamp = (value: number | null) => value ? new Date(value * 1000).toISOString() : '';
+
+function documentKey(url: string, businessId: string) {
+  const prefix = '/api/documents/media/';
+  if (!url.startsWith(prefix)) return null;
+  try {
+    const key = url.slice(prefix.length).split('/').map(decodeURIComponent).join('/');
+    return key.startsWith(`businesses/${businessId}/employee-onboarding/`) && !key.includes('..') && !key.includes('\\') ? key : null;
+  } catch { return null; }
+}
+
+export async function createI9InspectionExport(locals: App.Locals, request: Request, userId: string, selectedId: string | null) {
+  const db: DB | undefined = locals.DB, businessId = locals.businessId;
+  if (!db || !businessId || !locals.userId || !locals.sessionId) return { status: 401 as const };
+  if (!userId || userId.length > 128 || (selectedId !== null && (!selectedId || selectedId.length > 128))) return { status: 400 as const };
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records', userId);
+  if (!authority) return { status: 403 as const };
+  const membership = await db.prepare('SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?')
+    .bind(businessId, userId).first();
+  if (!membership) return { status: 404 as const };
+  const bucket = locals.env.DOC_MEDIA;
+  if (!bucket) return { status: 503 as const };
+  const documents = await db.prepare(documentProof).bind(businessId, userId, selectedId, selectedId).first<{ proof: string }>();
+  const activity = await db.prepare(auditProof).bind(businessId, userId).first<{ proof: string }>();
+  const rows = JSON.parse(documents?.proof ?? '[]') as DocumentRow[];
+  const audit = JSON.parse(activity?.proof ?? '[]') as AuditRow[];
+  if (!rows.length) return { status: 404 as const };
+  if (rows.length > MAX_DOCUMENTS || audit.length > MAX_AUDIT) return { status: 413 as const };
+  const files: Record<string, Uint8Array> = {};
+  const index: unknown[][] = [['Record ID', 'Uploaded file name', 'Uploaded at UTC', 'Archive file', 'SHA-256']];
+  let total = 0;
+  try {
+    for (let i = 0; i < rows.length; i++) {
+      const [id, url, name, submitted, created] = rows[i];
+      const key = documentKey(url, businessId);
+      if (!key) return { status: 503 as const };
+      const object = await bucket.get(key);
+      if (!object || object.size <= 0) return { status: 503 as const };
+      if (object.size > MAX_FILE_BYTES || total + object.size > MAX_FILE_BYTES) return { status: 413 as const };
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      if (bytes.length !== object.size || new TextDecoder().decode(bytes.subarray(0, 5)) !== '%PDF-') return { status: 503 as const };
+      total += bytes.length;
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      const hash = Array.from(digest, value => value.toString(16).padStart(2, '0')).join('');
+      const path = `forms/i9-${String(i + 1).padStart(3, '0')}.pdf`;
+      files[path] = bytes;
+      index.push([id, name, timestamp(submitted ?? created), path, hash]);
+    }
+    files['index.csv'] = strToU8(csv(index));
+    files['activity.csv'] = strToU8(csv([
+      ['Event ID', 'Action', 'Actor ID', 'Actor name', 'Time UTC', 'Details'],
+      ...audit.map(([id, action, actor, name, time, details]) => [id, action, actor, name, timestamp(time), details])
+    ]));
+    files['read-me.txt'] = strToU8('This archive contains direct-uploaded I-9 PDFs and selected related activity for one employee. Other documents, identity copies and activity are not included. This export is recorded separately. Checksums identify the exported bytes; they do not prove the original form is complete, authentic, or legally compliant.');
+    const archive = zipSync(files, { level: 0 });
+    if (archive.byteLength > MAX_ARCHIVE_BYTES) return { status: 413 as const };
+    const outcome = await commitHrFileWrite(db, request, authority, {
+      sessionId: locals.sessionId, action: 'employee_i9_records_exported', targetUserId: userId,
+      metadata: { recordCount: rows.length, selectedId },
+      condition: `(SELECT proof FROM (${documentProof})) IS ? AND (SELECT proof FROM (${auditProof})) IS ?
+        AND EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)`,
+      values: [businessId, userId, selectedId, selectedId, documents?.proof ?? '[]',
+        businessId, userId, activity?.proof ?? '[]', businessId, userId],
+      writes: id => [db.prepare(`INSERT INTO employee_sensitive_record_audit
+        (id,business_id,user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at)
+        SELECT ?,business_id,target_user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at
+        FROM account_audit_logs WHERE id = ?`).bind(crypto.randomUUID(), id)]
+    });
+    return outcome === 'saved' ? { status: 200 as const, archive } : { status: outcome === 'changed' ? 409 as const : 503 as const };
+  } catch {
+    return { status: 503 as const };
+  }
+}

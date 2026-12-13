@@ -258,7 +258,7 @@ expect('src/lib/server/schedules.ts', 'schedule drafts are atomic, separate, and
   source.includes('draft_write_token') &&
   source.includes('FROM json_each(?) AS item') &&
   source.includes("if (!payload) return fail(400, { error: 'No schedule data was submitted.' });") &&
-  source.includes("? await saveScheduleWeekDraftFromForm(db, form, locals, businessId)")
+  source.includes("? await saveScheduleWeekDraftFromForm(db, form, locals, businessId, context)")
 );
 
 expect('src/lib/server/schedules.ts', 'schedule user joins follow tenant memberships', (source) =>
