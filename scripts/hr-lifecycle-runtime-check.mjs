@@ -12,7 +12,7 @@ const config=JSON.parse(readFileSync('wrangler.jsonc','utf8'));
 const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-lifecycle-runtime.ts',contents:`
   import {submitEmployeeOnboardingItem,submitEmployeeOnboardingPacket,approveEmployeeOnboardingPackage,
     returnEmployeeOnboardingPackage,sendEmployeeOnboardingPackage,installStandardEmployeeOnboardingTemplate,
-    deleteEmployeeOnboardingTemplateItem,uploadCompletedI9} from './src/lib/server/admin.ts';
+    deleteEmployeeOnboardingTemplateItem,uploadCompletedI9,updateEmployeeEmploymentRecord} from './src/lib/server/admin.ts';
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pauseNext=false,waiting=false;
   export default {async fetch(request,bindings) {
@@ -55,6 +55,12 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     if(path==='/pause'){pauseNext=true;return Response.json({ok:true});}
     if(path==='/waiting')return Response.json({waiting});
     if(path==='/release'){waiting=false;return Response.json({ok:true});}
+    if(path==='/revoke-session'){await raw.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return Response.json({ok:true});}
+    if(path==='/restore-session'){await raw.exec("UPDATE sessions SET revoked_at=NULL WHERE id='owner-session'");return Response.json({ok:true});}
+    if(path==='/employment'){
+      const result=await updateEmployeeEmploymentRecord(post({user_id:'employee',employment_status:url.searchParams.get('status')||'active'}),owner);
+      return Response.json({status:result.status||200,success:result.success||false});
+    }
     if(path==='/fail-form'){await raw.exec("CREATE TRIGGER fixture_form_failure BEFORE INSERT ON employee_compliance_documents BEGIN SELECT RAISE(ABORT,'isolated form failure');END");return Response.json({ok:true});}
     if(path==='/fail-snapshot'){await raw.exec("CREATE TRIGGER fixture_snapshot_failure BEFORE INSERT ON employee_onboarding_sensitive_snapshots BEGIN SELECT RAISE(ABORT,'isolated snapshot failure');END");return Response.json({ok:true});}
     if(path==='/clear'){await raw.exec('DROP TRIGGER IF EXISTS fixture_form_failure;DROP TRIGGER IF EXISTS fixture_snapshot_failure;');return Response.json({ok:true});}
@@ -83,6 +89,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     const packet=await latest();
     return Response.json({packet,packages:(await raw.prepare("SELECT id,version,status,supersedes_package_id,locked_at FROM employee_onboarding_packages WHERE business_id='a' AND user_id='employee' ORDER BY version").all()).results,
       profile:await raw.prepare("SELECT real_name FROM employee_profiles WHERE business_id='a' AND user_id='employee'").first(),
+      employment:await raw.prepare("SELECT employment_status FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").first(),
       otherProfile:await raw.prepare("SELECT real_name FROM employee_profiles WHERE business_id='b' AND user_id='foreign'").first(),
       vaults:(await raw.prepare("SELECT encrypted_payload,status FROM employee_sensitive_record_vault WHERE business_id='a' AND user_id='employee'").all()).results,
       snapshots:(await raw.prepare("SELECT package_id,encrypted_payload FROM employee_onboarding_sensitive_snapshots WHERE business_id='a' AND user_id='employee'").all()).results,
@@ -132,5 +139,12 @@ try{
   assert.ok(complete.vaults.filter(record=>!record.encrypted_payload).every(record=>record.status==='empty'));
   assert.equal(complete.otherProfile.real_name,'PRIVATE OTHER RESTAURANT');assert.deepEqual(complete.foreignKeys,[]);
   assert.equal((await request('/form')).status,400);assert.equal((await request('/return')).status,400);
+  const beforeEmployment=await request('/inspect');
+  assert.equal((await paused('/employment?status=terminated',async()=>{await request('/revoke-session');})).status,409);
+  const deniedEmployment=await request('/inspect');assert.deepEqual(deniedEmployment.employment,beforeEmployment.employment);
+  await request('/restore-session');assert.equal((await request('/employment?status=active')).success,true);
+  const savedEmployment=await request('/inspect');assert.equal(savedEmployment.employment.employment_status,'active');
+  assert.equal(savedEmployment.audits.filter(row=>row.action==='employee_employment_record_updated').length,1);
+  console.log('PASS actual Workers/D1 employment record save and audit reject mid-commit session revocation');
   console.log('PASS actual Workers/D1/R2: four-form packet, independent employer I-9 upload, encrypted profile, official PDF uploads, immutable accepted/replacement versions, installation and save/review races, atomic failure rollback and tenant preservation');
 }finally{await runtime.dispose();}

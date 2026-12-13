@@ -67,6 +67,8 @@ expect('src/routes/api/internal/schema-readiness/+server.ts', 'schema readiness 
   source.includes('missingCoreIndexes') &&
   source.includes('missingCoreColumns') &&
   source.includes("schedule_weeks: [") &&
+  source.includes('i9_evidence_json') &&
+  source.includes('i9_upload_audit_id') &&
   source.includes("'draft_write_token'") &&
   source.includes('business_position_permissions') &&
   source.includes('idx_business_users_business_position') &&

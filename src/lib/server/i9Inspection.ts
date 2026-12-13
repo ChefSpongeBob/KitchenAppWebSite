@@ -1,20 +1,21 @@
 import { strToU8, zipSync } from 'fflate/browser';
 import { csvEscape } from '#lib/server/csv.ts';
 import { commitHrFileWrite, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
+import { decryptI9UploadEvidence, type I9UploadEvidence } from '#lib/server/i9AuditEvidence.ts';
 
 type DB = App.RuntimeEnv['DB'];
-type DocumentRow = [string, string, string, number | null, number, number];
-type AuditRow = [string, string, string | null, string | null, number, string];
+type DocumentRow = [string, string, string, number | null, number, number, string | null];
+type AuditRow = [string, string, string | null, string | null, number, string, string | null];
 const MAX_DOCUMENTS = 50;
 const MAX_AUDIT = 2000;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
-const documentProof = `SELECT json_group_array(json_array(id,file_url,file_name,submitted_at,created_at,updated_at)) AS proof
-  FROM (SELECT id,file_url,file_name,submitted_at,created_at,updated_at FROM employee_compliance_documents
+const documentProof = `SELECT json_group_array(json_array(id,file_url,file_name,submitted_at,created_at,updated_at,i9_upload_audit_id)) AS proof
+  FROM (SELECT id,file_url,file_name,submitted_at,created_at,updated_at,i9_upload_audit_id FROM employee_compliance_documents
     WHERE business_id = ? AND user_id = ? AND document_type = 'i9_direct' AND onboarding_item_id IS NULL
       AND (? IS NULL OR id = ?) ORDER BY created_at,id LIMIT 51)`;
-const auditProof = `SELECT json_group_array(json_array(id,action,actor_user_id,actor_name,created_at,metadata_json)) AS proof FROM (
-  SELECT a.id,a.action,a.actor_user_id,u.display_name AS actor_name,a.created_at,a.metadata_json
+const auditProof = `SELECT json_group_array(json_array(id,action,actor_user_id,actor_name,created_at,metadata_json,i9_evidence_json)) AS proof FROM (
+  SELECT a.id,a.action,a.actor_user_id,u.display_name AS actor_name,a.created_at,a.metadata_json,a.i9_evidence_json
   FROM employee_sensitive_record_audit a LEFT JOIN users u ON u.id = a.actor_user_id
   WHERE a.business_id = ? AND a.user_id = ? AND (a.action IN ('employee_i9_direct_uploaded','employee_i9_records_exported')
     OR (a.action = 'employee_onboarding_media_read' AND json_extract(CASE WHEN json_valid(a.metadata_json)
@@ -53,11 +54,25 @@ export async function createI9InspectionExport(locals: App.Locals, request: Requ
   if (!rows.length) return { status: 404 as const };
   if (rows.length > MAX_DOCUMENTS || audit.length > MAX_AUDIT) return { status: 413 as const };
   const files: Record<string, Uint8Array> = {};
-  const index: unknown[][] = [['Record ID', 'Uploaded file name', 'Uploaded at UTC', 'Archive file', 'SHA-256']];
+  const index: unknown[][] = [['Record ID', 'Uploaded file name', 'Uploaded at UTC', 'Archive file', 'SHA-256', 'Upload checksum']];
   let total = 0;
   try {
+    const evidenceByDocument = new Map<string, { eventId: string; evidence: I9UploadEvidence }>();
+    const auditRows: unknown[][] = [];
+    for (const [id, action, actor, name, time, details, encrypted] of audit) {
+      let identity: I9UploadEvidence | null = null;
+      if (encrypted) {
+        identity = await decryptI9UploadEvidence(locals.env, businessId, userId, id, encrypted);
+        const metadata = JSON.parse(details) as { recordId?: unknown };
+        if (identity.action !== action || identity.createdAt !== time || identity.documentId !== metadata.recordId ||
+            (actor !== null && identity.actorId !== actor) || evidenceByDocument.has(identity.documentId)) return { status: 503 as const };
+        evidenceByDocument.set(identity.documentId, { eventId: id, evidence: identity });
+      }
+      auditRows.push([id, action, identity?.actorId ?? actor, identity?.actorName || name,
+        identity?.actorEmail ?? '', timestamp(time), details]);
+    }
     for (let i = 0; i < rows.length; i++) {
-      const [id, url, name, submitted, created] = rows[i];
+      const [id, url, name, submitted, created, , expectedAuditId] = rows[i];
       const key = documentKey(url, businessId);
       if (!key) return { status: 503 as const };
       const object = await bucket.get(key);
@@ -68,16 +83,19 @@ export async function createI9InspectionExport(locals: App.Locals, request: Requ
       total += bytes.length;
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
       const hash = Array.from(digest, value => value.toString(16).padStart(2, '0')).join('');
+      const recorded = evidenceByDocument.get(id);
+      if ((expectedAuditId && (!recorded || recorded.eventId !== expectedAuditId)) ||
+          (recorded && (recorded.eventId !== expectedAuditId || recorded.evidence.sha256 !== hash))) return { status: 503 as const };
       const path = `forms/i9-${String(i + 1).padStart(3, '0')}.pdf`;
       files[path] = bytes;
-      index.push([id, name, timestamp(submitted ?? created), path, hash]);
+      index.push([id, name, timestamp(submitted ?? created), path, hash, recorded ? 'Matched' : 'Not recorded']);
     }
     files['index.csv'] = strToU8(csv(index));
     files['activity.csv'] = strToU8(csv([
-      ['Event ID', 'Action', 'Actor ID', 'Actor name', 'Time UTC', 'Details'],
-      ...audit.map(([id, action, actor, name, time, details]) => [id, action, actor, name, timestamp(time), details])
+      ['Event ID', 'Action', 'Actor ID', 'Actor name', 'Actor account at upload', 'Time UTC', 'Details'],
+      ...auditRows
     ]));
-    files['read-me.txt'] = strToU8('This archive contains direct-uploaded I-9 PDFs and selected related activity for one employee. Other documents, identity copies and activity are not included. This export is recorded separately. Checksums identify the exported bytes; they do not prove the original form is complete, authentic, or legally compliant.');
+    files['read-me.txt'] = strToU8('This archive contains direct-uploaded I-9 PDFs and selected related activity for one employee. Other documents, identity copies and activity are not included. This export is recorded separately. Where recorded, the upload checksum is compared with the exported bytes. Older uploads may not have a recorded checksum. A matching checksum does not prove a form is complete, authentic, or legally compliant.');
     const archive = zipSync(files, { level: 0 });
     if (archive.byteLength > MAX_ARCHIVE_BYTES) return { status: 413 as const };
     const outcome = await commitHrFileWrite(db, request, authority, {

@@ -256,6 +256,28 @@ await check('authorized completed I-9 uploads need no packet and preserve earlie
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_direct_uploaded'").get().n,2);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_direct_uploaded'").get().n,2);
 });
+await check('direct I-9 records an encrypted uploader snapshot and the uploaded PDF checksum',async t=>{
+  t.sqlite.exec("UPDATE users SET display_name='Example Manager' WHERE id='owner'");
+  let putOptions;const put=t.bucket.put;t.bucket.put=async (...args)=>{putOptions=args[2];return put(...args);};
+  const file=pdf('valid.pdf');assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file}),t.locals,'employee')).success,true);
+  const document=t.sqlite.prepare("SELECT id,i9_upload_audit_id FROM employee_compliance_documents WHERE document_type='i9_direct'").get();
+  const event=t.sqlite.prepare('SELECT * FROM employee_sensitive_record_audit WHERE id=?').get(document.i9_upload_audit_id);
+  assert.doesNotMatch(event.i9_evidence_json,/Example Manager|owner@example\.invalid/);
+  const evidence=await t.load('src/lib/server/i9AuditEvidence.ts').decryptI9UploadEvidence(t.locals.env,'a','employee',event.id,event.i9_evidence_json);
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),byte=>byte.toString(16).padStart(2,'0')).join('');
+  assert.equal(evidence.actorId,'owner');assert.equal(evidence.actorName,'Example Manager');assert.equal(evidence.actorEmail,'owner@example.invalid');
+  assert.equal(evidence.createdAt,event.created_at);assert.equal(evidence.documentId,document.id);assert.equal(evidence.sha256,hash);assert.equal(putOptions.sha256,hash);
+});
+await check('direct I-9 refuses missing encryption before storing a file',async t=>{
+  t.locals.env={DB:t.db};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,503);
+  assert.equal(t.objects.size,3);assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+});
+await check('direct I-9 rejects a changed uploader identity before commit',async t=>{
+  const put=t.bucket.put;t.bucket.put=async (...args)=>{await put(...args);t.sqlite.exec("UPDATE users SET display_name='Changed name' WHERE id='owner'");};
+  assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:pdf('valid.pdf')}),t.locals,'employee')).status,409);
+  assert.equal(t.objects.size,3);assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_compliance_documents WHERE document_type='i9_direct'").get().n,0);
+});
 await check('direct I-9 uploads reject spoofed PDFs and foreign or unauthorized people', async t => {
   const fake=new File(['not a PDF'],'fake.pdf',{type:'application/pdf'});
   assert.equal((await t.admin.uploadCompletedI9(t.request({}, {file:fake}),t.locals,'employee')).status,400);

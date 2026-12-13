@@ -133,6 +133,72 @@ await check('employment records reject impossible dates before changing retentio
   assert.ok(!saved.hire_date && !saved.start_date && !saved.termination_date);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,0);
 });
+await check('employment record edits reject a session revoked before commit',async t=>{
+  const prepare=t.db.prepare,batch=t.db.batch;let inBatch=false;
+  t.db.prepare=sql=>{const statement=prepare(sql);if(sql.includes('INSERT INTO employee_employment_records')){
+    const run=statement.run;statement.run=async()=>{if(!inBatch)t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return run();};
+  }return statement;};
+  t.db.batch=async statements=>{t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");inBatch=true;try{return await batch(statements);}finally{inBatch=false;}};
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',employment_status:'terminated',start_date:'2025-01-01',termination_date:'2025-12-01'}),t.owner);
+  assert.equal(result.status,409);
+  assert.equal(t.sqlite.prepare("SELECT employment_status FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get().employment_status,'onboarding');
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,0);
+});
+await check('authorized employment edits save valid dates and their audit together',async t=>{
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',employment_status:'terminated',start_date:'2024-02-29',termination_date:'2025-12-01'}),t.owner);
+  assert.equal(result.success,true);
+  const saved=t.sqlite.prepare("SELECT employment_status,start_date,termination_date FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get();
+  assert.equal(saved.employment_status,'terminated');assert.equal(saved.start_date,'2024-02-29');assert.equal(saved.termination_date,'2025-12-01');
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,1);
+});
+await check('employment edits accept an active tenant department and reporting manager',async t=>{
+  t.insert('schedule_departments',{id:'dept-a',business_id:'a',name:'Kitchen',created_at:now,updated_at:now});
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',primary_schedule_department:'Kitchen',manager_user_id:'manager'}),t.owner);
+  assert.equal(result.success,true);
+  const saved=t.sqlite.prepare("SELECT primary_schedule_department,manager_user_id FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get();
+  assert.equal(saved.primary_schedule_department,'Kitchen');assert.equal(saved.manager_user_id,'manager');
+});
+await check('employment edit uses the same trimmed department name as the schedule selector',async t=>{
+  t.insert('schedule_departments',{id:'dept-a',business_id:'a',name:' Kitchen ',created_at:now,updated_at:now});
+  assert.equal((await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',primary_schedule_department:'Kitchen'}),t.owner)).success,true);
+});
+for(const [label,mutation] of [
+  ['department deactivation',"UPDATE schedule_departments SET is_active=0 WHERE id='dept-a'"],
+  ['reporting manager removal',"UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='manager'"],
+  ['reporting manager demotion',"UPDATE business_users SET role='staff' WHERE business_id='a' AND user_id='manager'"]
+]) await check('employment edit rejects '+label+' before commit',async t=>{
+  t.insert('schedule_departments',{id:'dept-a',business_id:'a',name:'Kitchen',created_at:now,updated_at:now});
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec(mutation);return batch(statements);};
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',primary_schedule_department:'Kitchen',manager_user_id:'manager'}),t.owner);
+  assert.equal(result.status,409);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,0);
+});
+await check('employment edit cannot target another restaurant',async t=>{
+  assert.equal((await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'foreign'}),t.owner)).status,404);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_employment_records WHERE business_id='a' AND user_id='foreign'").get().n,0);
+});
+await check('employment edit can create an absent record for a tenant member',async t=>{
+  t.sqlite.exec("DELETE FROM employee_employment_records WHERE business_id='a' AND user_id='employee'");
+  assert.equal((await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee'}),t.owner)).success,true);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get().n,1);
+});
+for(const [label,mutation] of [
+  ['actor removal',"UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='owner'"],
+  ['target role change',"UPDATE business_users SET role='owner' WHERE business_id='a' AND user_id='employee'"],
+  ['concurrent record edit',"UPDATE employee_employment_records SET job_title='Concurrent' WHERE business_id='a' AND user_id='employee'"]
+]) await check('employment record edit rejects '+label+' before commit',async t=>{
+  const batch=t.db.batch;t.db.batch=async statements=>{t.sqlite.exec(mutation);return batch(statements);};
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',employment_status:'terminated'}),t.owner);
+  assert.equal(result.status,409);
+  assert.equal(t.sqlite.prepare("SELECT employment_status FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get().employment_status,'onboarding');
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_employment_record_updated'").get().n,0);
+});
+await check('employment record edit rolls back when its audit cannot be saved',async t=>{
+  t.sqlite.exec("CREATE TRIGGER fixture_employment_audit_failure BEFORE INSERT ON account_audit_logs WHEN NEW.action='employee_employment_record_updated' BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
+  const result=await t.admin.updateEmployeeEmploymentRecord(formRequest({user_id:'employee',employment_status:'terminated'}),t.owner);
+  assert.equal(result.status,503);
+  assert.equal(t.sqlite.prepare("SELECT employment_status FROM employee_employment_records WHERE business_id='a' AND user_id='employee'").get().employment_status,'onboarding');
+});
 await check('structured-form failure rolls profile, encrypted vault, compliance, item and audits back together',async t=>{
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_compliance_documents BEGIN SELECT RAISE(ABORT,'isolated compliance failure');END");
   assert.equal((await t.admin.submitEmployeeOnboardingItem(t.form(),t.employee,t.env)).status,503);

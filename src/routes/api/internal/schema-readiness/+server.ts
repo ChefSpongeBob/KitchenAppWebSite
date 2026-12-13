@@ -186,6 +186,8 @@ const REQUIRED_CORE_INDEXES = [
 ];
 
 const REQUIRED_CORE_COLUMNS: Record<string, string[]> = {
+  employee_sensitive_record_audit: ['i9_evidence_json'],
+  employee_compliance_documents: ['i9_upload_audit_id'],
   employee_onboarding_revisions: ['id', 'business_id', 'user_id', 'package_id', 'source_id', 'record_kind',
     'file_url', 'source_file_url', 'encrypted_payload', 'payload_iv', 'key_version', 'encryption_algorithm',
     'corrected_at', 'corrected_by', 'audit_id'],

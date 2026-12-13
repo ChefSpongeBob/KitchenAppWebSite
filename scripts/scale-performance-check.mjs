@@ -243,8 +243,9 @@ expect('src/routes/+page.svelte', 'marketing carousel does not advance while hid
   source.includes("document.visibilityState !== 'visible'")
 );
 
-expect('src/routes/api/documents/media/[...key]/+server.ts', 'document media responses stream from R2', (source) =>
-  source.includes('new Response(object.body') && !source.includes('object.arrayBuffer()')
+expect('src/routes/api/documents/media/[...key]/+server.ts', 'ordinary documents stream; direct I-9 integrity reads are bounded', (source) =>
+  source.includes('checkedI9Bytes ?? object.body') && source.includes("record_kind === 'direct_i9'") &&
+  source.includes('object.size > 15 * 1024 * 1024') && source.includes("crypto.subtle.digest('SHA-256', checkedI9Bytes)")
 );
 
 expect('docs/PROJECT_HANDOFF.md', 'scale readiness notes exist', (source) =>

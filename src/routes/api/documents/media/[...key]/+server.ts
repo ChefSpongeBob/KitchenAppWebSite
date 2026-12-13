@@ -5,6 +5,7 @@ import { canAccessEmployeeSensitiveData } from '#lib/server/sensitive.ts';
 import { confirmHrMediaRead, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
 import { documentFeatureKey } from '#lib/features/appFeatures.ts';
 import { featureAccessForLocals } from '#lib/server/featureAccess.ts';
+import { decryptI9UploadEvidence } from '#lib/server/i9AuditEvidence.ts';
 
 type OnboardingMediaRecord = {
   user_id: string;
@@ -87,7 +88,7 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
   const fileUrl = `/api/documents/media/${encodedKey}`;
   const businessMediaPrefix = `businesses/${locals.businessId}/`;
   let onboardingAccess: { authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>;
-    record: OnboardingMediaRecord | null; condition: string; values: (string | null)[] } | null = null;
+    record: OnboardingMediaRecord | null; condition: string; values: (string | number | null)[] } | null = null;
 
   if (key.includes('/employee-onboarding/')) {
     if (key.startsWith('businesses/') && !key.startsWith(businessMediaPrefix)) {
@@ -283,6 +284,39 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     return new Response('Not found.', { status: 404 });
   }
 
+  let checkedI9Bytes: ArrayBuffer | null = null;
+  if (onboardingAccess?.record?.record_kind === 'direct_i9') {
+    const record = onboardingAccess.record;
+    const evidenceSql = `SELECT json_array(c.i9_upload_audit_id, a.action, a.actor_user_id, a.created_at,
+      a.metadata_json, a.i9_evidence_json) AS proof FROM employee_compliance_documents c
+      LEFT JOIN employee_sensitive_record_audit a ON a.id = c.i9_upload_audit_id
+        AND a.business_id = c.business_id AND a.user_id = c.user_id
+      WHERE c.id = ? AND c.business_id = ? AND c.user_id = ?`;
+    const evidenceValues = [record.record_id, record.business_id, record.user_id];
+    try {
+      const row = await locals.DB.prepare(evidenceSql).bind(...evidenceValues).first<{ proof: string }>();
+      if (!row) throw new Error('Missing I-9 reference.');
+      const [auditId, action, actorId, createdAt, metadata, encrypted] = JSON.parse(row.proof) as
+        [string | null, string | null, string | null, number | null, string | null, string | null];
+      if (auditId) {
+        if (!encrypted || !metadata || !createdAt || object.size <= 0 || object.size > 15 * 1024 * 1024) throw new Error('Missing I-9 evidence.');
+        const evidence = await decryptI9UploadEvidence(locals.env, record.business_id, record.user_id, auditId, encrypted);
+        if (action !== evidence.action || createdAt !== evidence.createdAt || evidence.documentId !== record.record_id ||
+            JSON.parse(metadata).recordId !== record.record_id || (actorId !== null && actorId !== evidence.actorId)) throw new Error('Changed I-9 evidence.');
+        checkedI9Bytes = await object.arrayBuffer();
+        const digest = await crypto.subtle.digest('SHA-256', checkedI9Bytes);
+        const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
+        if (checkedI9Bytes.byteLength !== object.size || hash !== evidence.sha256) throw new Error('Changed I-9 file.');
+      }
+      onboardingAccess.condition += ` AND (${evidenceSql}) IS ?`;
+      onboardingAccess.values.push(...evidenceValues, row.proof);
+    } catch {
+      logOperationalEvent({ level: 'error', event: 'document_media_integrity_failed', request,
+        businessId: locals.businessId, userId: locals.userId, status: 503 });
+      return new Response('Document temporarily unavailable.', { status: 503, headers: { 'cache-control': 'private, no-store' } });
+    }
+  }
+
   if (onboardingAccess) {
     const record = onboardingAccess.record;
     const outcome = await confirmHrMediaRead(locals.DB, request, onboardingAccess.authority, {
@@ -311,5 +345,5 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
   headers.set('cache-control', 'private, no-store');
   headers.set('etag', object.httpEtag);
 
-  return new Response(object.body as unknown as BodyInit, { headers });
+  return new Response(checkedI9Bytes ?? object.body as unknown as BodyInit, { headers });
 };

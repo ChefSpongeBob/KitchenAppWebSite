@@ -75,6 +75,7 @@ import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
 import { readHrFileAuthority, commitHrFileWrite, hrFileWriteGuard, liveHrSessionSql } from '#lib/server/hrFileWrites.ts';
 import { validateHrDocumentUpload } from '#lib/server/hrUploadValidation.ts';
+import { encryptI9UploadEvidence, sha256File } from '#lib/server/i9AuditEvidence.ts';
 
 type D1 = App.RuntimeEnv['DB'];
 let creatorCategoryRegistryEnsured = false;
@@ -576,7 +577,8 @@ async function uploadEmployeeOnboardingMedia(
   businessId: string,
   userId: string,
   file: File,
-  stagedUrls?: string[]
+  stagedUrls?: string[],
+  sha256?: string
 ) {
   const contentType = file.type || 'application/octet-stream';
   const filenameExtension = extensionFromFilename(file.name);
@@ -593,6 +595,7 @@ async function uploadEmployeeOnboardingMedia(
   // Track the unique object before put: a failed response can follow a successful R2 write.
   stagedUrls?.push(url);
   await bucket.put(key, file.stream() as unknown as WorkerReadableStream, {
+    ...(sha256 ? { sha256 } : {}),
     httpMetadata: {
       contentType: extensionFromContentType(contentType) ? contentType :
         ({ pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
@@ -5138,34 +5141,39 @@ export async function deleteAnnouncementHistory(request: Request, locals: App.Lo
   return { success: true };
 }
 
+const employmentRecordSnapshotSql = `SELECT json_object(
+  'role', bu.role, 'active', COALESCE(bu.is_active, 1), 'position', bu.position_id,
+  'positionName', bp.name, 'record', (SELECT json_array(employment_status, employment_type,
+    job_title, department, primary_schedule_department, hire_date, start_date, termination_date,
+    pay_type, manager_user_id, onboarding_package_id, updated_at, updated_by)
+    FROM employee_employment_records WHERE business_id = bu.business_id AND user_id = bu.user_id)
+) AS proof FROM business_users bu LEFT JOIN business_positions bp
+  ON bp.id = bu.position_id AND bp.business_id = bu.business_id
+  WHERE bu.business_id = ? AND bu.user_id = ?`;
+
+const employmentManagerSnapshotSql = `SELECT json_array(role, COALESCE(is_active, 1)) AS proof
+  FROM business_users WHERE business_id = ? AND user_id = ?`;
+
 export async function updateEmployeeEmploymentRecord(request: Request, locals: App.Locals) {
   requireAdmin(locals.userRole);
   if (!canManageEmployeeRecords(locals)) return fail(403, { error: 'Employee profile access required.' });
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'people');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'Employee profile access required.' });
   const formData = await request.formData();
   const userId = String(formData.get('user_id') ?? '').trim();
-  if (!userId || !(await userBelongsToBusiness(db, userId, businessId))) {
-    return fail(404, { error: 'Employee not found.' });
-  }
-
-  const target = await db
-    .prepare(
-      `SELECT bu.role, bp.name AS position_name
-       FROM business_users bu
-       LEFT JOIN business_positions bp ON bp.id = bu.position_id AND bp.business_id = bu.business_id
-       WHERE bu.business_id = ? AND bu.user_id = ?
-       LIMIT 1`
-    )
-    .bind(businessId, userId)
-    .first<{ role: string; position_name: string | null }>();
-  const actorIsOwner = isOwnerRole(locals.businessRole);
-  const targetRole = normalizeBusinessRole(target?.role);
+  if (!userId) return fail(404, { error: 'Employee not found.' });
+  const targetSnapshot = await db.prepare(employmentRecordSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!targetSnapshot) return fail(404, { error: 'Employee not found.' });
+  const target = JSON.parse(targetSnapshot.proof) as { role: string; positionName: string | null };
+  const actorIsOwner = isOwnerRole(authority.role);
+  const targetRole = normalizeBusinessRole(target.role);
   if (targetRole === 'owner' && (!actorIsOwner || userId !== locals.userId)) {
     return fail(403, { error: 'Only the owner can update the owner employment record.' });
   }
-  if (targetRole === 'manager' && !canManageManagerAccounts(locals)) {
+  if (targetRole === 'manager' && !actorIsOwner && !authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to update manager employment records.' });
   }
 
@@ -5179,7 +5187,7 @@ export async function updateEmployeeEmploymentRecord(request: Request, locals: A
     ? employmentTypeRaw
     : 'employee';
   const payType = ['', 'hourly', 'salary'].includes(payTypeRaw) ? payTypeRaw : '';
-  const jobTitle = target?.position_name || formString(formData, 'job_title', 120);
+  const jobTitle = target.positionName || formString(formData, 'job_title', 120);
   const primaryDepartment = formString(formData, 'primary_schedule_department', 120);
   const hireDate = formString(formData, 'hire_date', 10);
   const startDate = formString(formData, 'start_date', 10);
@@ -5195,26 +5203,32 @@ export async function updateEmployeeEmploymentRecord(request: Request, locals: A
   if (primaryDepartment && !departments.includes(primaryDepartment)) {
     return fail(400, { error: 'Choose a valid schedule department.' });
   }
+  let managerProof: string | null = null;
   if (managerUserId) {
-    const manager = await db
-      .prepare(`SELECT role FROM business_users WHERE business_id = ? AND user_id = ? AND COALESCE(is_active, 1) = 1 LIMIT 1`)
-      .bind(businessId, managerUserId)
-      .first<{ role: string }>();
-    if (!manager || !isBusinessAdminRole(manager.role)) {
+    const manager = await db.prepare(employmentManagerSnapshotSql).bind(businessId, managerUserId).first<{ proof: string }>();
+    const managerState = manager ? JSON.parse(manager.proof) as [string, number] : null;
+    if (!managerState || managerState[1] !== 1 || !isBusinessAdminRole(managerState[0])) {
       return fail(400, { error: 'Choose an active manager from this business.' });
     }
+    managerProof = manager!.proof;
   }
 
   const now = Math.floor(Date.now() / 1000);
-  await db
-    .prepare(
-      `
-      INSERT INTO employee_employment_records (
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_employment_record_updated', targetUserId: userId,
+    metadata: { employmentStatus, employmentType, jobTitle, primaryDepartment },
+    condition: `(${employmentRecordSnapshotSql}) IS ?
+      AND (? = '' OR EXISTS (SELECT 1 FROM schedule_departments
+        WHERE business_id = ? AND trim(name) = ? AND is_active = 1))
+      AND (? IS NULL OR (${employmentManagerSnapshotSql}) IS ?)`,
+    values: [businessId, userId, targetSnapshot.proof, primaryDepartment, businessId, primaryDepartment,
+      managerUserId, businessId, managerUserId, managerProof],
+    writes: auditId => [db.prepare(`INSERT INTO employee_employment_records (
         business_id, user_id, employment_status, employment_type, job_title,
         department, primary_schedule_department, hire_date, start_date,
         termination_date, pay_type, manager_user_id, created_at, updated_at, updated_by
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}
       ON CONFLICT(business_id, user_id) DO UPDATE SET
         employment_status = excluded.employment_status,
         employment_type = excluded.employment_type,
@@ -5228,35 +5242,12 @@ export async function updateEmployeeEmploymentRecord(request: Request, locals: A
         manager_user_id = excluded.manager_user_id,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
-      `
-    )
-    .bind(
-      businessId,
-      userId,
-      employmentStatus,
-      employmentType,
-      jobTitle,
-      primaryDepartment,
-      primaryDepartment,
-      hireDate,
-      startDate,
-      terminationDate,
-      payType,
-      managerUserId,
-      now,
-      now,
-      locals.userId ?? null
-    )
-    .run();
-
-  await writeAuditLog(db, {
-    action: 'employee_employment_record_updated',
-    request,
-    businessId,
-    actorUserId: locals.userId ?? null,
-    targetUserId: userId,
-    metadata: { employmentStatus, employmentType, jobTitle, primaryDepartment }
+      `).bind(businessId, userId, employmentStatus, employmentType, jobTitle, primaryDepartment,
+        primaryDepartment, hireDate, startDate, terminationDate, payType, managerUserId, now, now,
+        authority.actor, auditId)]
   });
+  if (result === 'changed') return fail(409, { error: 'Employee details or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Employment details could not be saved. Please try again.' });
   return { success: true, message: 'Employment details saved.' };
 }
 
@@ -6596,26 +6587,39 @@ export async function uploadCompletedI9(request: Request, locals: App.Locals, us
   const uploadError = await validateHrDocumentUpload(file, true);
   if (uploadError) return fail(400, { error: uploadError });
   if (!locals.MEDIA_BUCKET) return fail(503, { error: 'Document storage is not configured.' });
+  if (!isSensitiveEncryptionConfigured(locals.env)) return sensitiveConfigurationFailure();
 
-  const staged: string[] = [], id = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
+  const identity = await db.prepare(`SELECT json_array(COALESCE(display_name, ''), email) AS proof
+    FROM users WHERE id = ?`).bind(authority.actor).first<{ proof: string }>();
+  if (!identity) return fail(403, { error: 'Your access changed. Sign in again.' });
+  const [actorName, actorEmail] = JSON.parse(identity.proof) as [string, string];
+  if (!actorEmail) return fail(503, { error: 'The uploader identity could not be recorded.' });
+  const staged: string[] = [], id = crypto.randomUUID(), eventId = crypto.randomUUID();
   let outcome: 'saved' | 'changed' | 'unavailable' = 'unavailable';
   try {
-    const uploaded = await uploadEmployeeOnboardingMedia(locals.MEDIA_BUCKET, businessId, userId, file, staged);
+    const sha256 = await sha256File(file);
+    const uploaded = await uploadEmployeeOnboardingMedia(locals.MEDIA_BUCKET, businessId, userId, file, staged, sha256);
+    const now = Math.floor(Date.now() / 1000);
+    const evidence = await encryptI9UploadEvidence(locals.env, businessId, userId, eventId, {
+      actorId: authority.actor, actorName, actorEmail, action: 'employee_i9_direct_uploaded', documentId: id,
+      createdAt: now, sha256
+    });
     const fileName = normalizePlainTextInput(file.name, { maxLength: 180 }) || 'completed-i9.pdf';
     outcome = await commitHrFileWrite(db, request, authority, {
-    sessionId: locals.sessionId,
+    sessionId: locals.sessionId, createdAt: now,
       action: 'employee_i9_direct_uploaded', targetUserId: userId,
       metadata: { recordId: id, recordKind: 'direct_i9' },
-      condition: `(${onboardingEmployeeSql}) IS ? AND ${liveHrSessionSql}`,
-      values: [businessId, userId, employee.proof, locals.sessionId, authority.actor],
+      condition: `(${onboardingEmployeeSql}) IS ? AND ${liveHrSessionSql}
+        AND (SELECT json_array(COALESCE(display_name, ''), email) FROM users WHERE id = ?) IS ?`,
+      values: [businessId, userId, employee.proof, locals.sessionId, authority.actor, authority.actor, identity.proof],
       writes: auditId => [db.prepare(`INSERT INTO employee_compliance_documents
-        (id, business_id, user_id, document_type, status, file_url, file_name, submitted_at, created_at, updated_at)
-        SELECT ?, ?, ?, 'i9_direct', 'stored', ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
-        .bind(id, businessId, userId, uploaded.url, fileName, now, now, now, auditId),
+        (id, business_id, user_id, document_type, status, file_url, file_name, submitted_at, created_at, updated_at, i9_upload_audit_id)
+        SELECT ?, ?, ?, 'i9_direct', 'stored', ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
+        .bind(id, businessId, userId, uploaded.url, fileName, now, now, now, eventId, auditId),
       db.prepare(`INSERT INTO employee_sensitive_record_audit
-        (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
-        SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at
-        FROM account_audit_logs WHERE id = ?`).bind(crypto.randomUUID(), auditId)]
+        (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at, i9_evidence_json)
+        SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at, ?
+        FROM account_audit_logs WHERE id = ?`).bind(eventId, evidence, auditId)]
     });
   } catch {
     logOperationalError({ event: 'hr_file_write_failed', businessId, metadata: { phase: 'upload', action: 'direct_i9' } });

@@ -68,6 +68,11 @@ const { outputFiles } = await build({
         const record=await db.prepare("SELECT file_url FROM employee_compliance_documents WHERE business_id='a' AND user_id='direct' AND document_type='i9_direct' ORDER BY rowid LIMIT 1").first();
         return media({params:{key:record.file_url.replace('/api/documents/media/','')},locals,request});
       }
+      if(path==='/alter-direct') {
+        const record=await db.prepare("SELECT file_url FROM employee_compliance_documents WHERE business_id='a' AND user_id='direct' AND document_type='i9_direct' ORDER BY rowid LIMIT 1").first();
+        await bindings.DOC_MEDIA.put(record.file_url.replace('/api/documents/media/',''),'%PDF-1.7 altered isolated content');
+        return Response.json({ok:true});
+      }
       if(path==='/template'||path==='/verify'||path==='/delete') {
         const form=new FormData(),pdf=name=>url.searchParams.has('invalid') ? new File(['not a PDF'],name,{type:'application/pdf'}) : pdfFile(name);
         if(path==='/template') {
@@ -151,5 +156,8 @@ try {
   assert.equal((await response('/direct-media?actor=manager')).status,403);assert.equal((await response('/direct-media?actor=foreign')).status,404);
   const audited=await request('/direct-state');assert.equal(audited.audits.length,2);
   for(const audit of audited.audits){const metadata=JSON.parse(audit.metadata_json);assert.equal(metadata.recordKind,'direct_i9');assert.equal(metadata.recordId,direct.records[0].id);assert.equal(metadata.packageId,null);}
+  await request('/alter-direct');assert.equal((await response('/direct-media')).status,503);
+  assert.equal((await request('/direct-state')).audits.length,2);
+  console.log('PASS actual Workers/D1/R2 private I-9 media rejects an altered stored object before returning bytes');
   console.log('PASS actual Workers/D1/R2: atomic I-9 rollback, barrier-controlled template/verification races, revoked authority, retained files, scoped deletes and private media denial');
 } finally {await runtime.dispose();}

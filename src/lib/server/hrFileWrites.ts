@@ -86,10 +86,10 @@ export async function confirmHrMediaRead(db: D1, request: Request,
 
 export async function commitHrFileWrite(db: D1, request: Request,
   authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
-  options: { action: string; sessionId: string | null | undefined; auditId?: string; targetUserId?: string; email?: string; condition: string; values: (string | number | null)[];
+  options: { action: string; sessionId: string | null | undefined; auditId?: string; createdAt?: number; targetUserId?: string; email?: string; condition: string; values: (string | number | null)[];
     metadata: Record<string, unknown>; writes: (auditId: string) => ReturnType<D1['prepare']>[] }) {
   if (!options.sessionId) return 'changed';
-  const id = options.auditId ?? crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
+  const id = options.auditId ?? crypto.randomUUID(), now = options.createdAt ?? Math.floor(Date.now() / 1000);
   const claim = db.prepare(`INSERT INTO account_audit_logs
     (id, business_id, actor_user_id, target_user_id, action, email_hash, ip_hash, user_agent_hash, metadata_json, created_at)
     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`)

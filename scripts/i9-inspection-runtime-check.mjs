@@ -13,6 +13,7 @@ const {build}=runtimeTools('esbuild'),{Miniflare}=runtimeTools('miniflare');
 const config=JSON.parse(readFileSync('wrangler.jsonc','utf8'));
 const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'i9-inspection-runtime.ts',contents:`
   import {GET} from './src/routes/admin/users/[id]/i9-records.zip/+server.ts';
+  import {uploadCompletedI9} from './src/lib/server/admin.ts';
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pause=false,waiting=false;
   export default {async fetch(request,env) {
@@ -21,11 +22,12 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'i9-
       await db.batch(${JSON.stringify(schema)}.map(sql=>db.prepare(sql)));
       const q=[];
       for(const id of ['a','b'])q.push(db.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
-      for(const [id,business,role] of [['owner','a','owner'],['employee','a','staff'],['foreign','b','owner']]){
+      for(const [id,business,role] of [['owner','a','owner'],['uploader','a','manager'],['employee','a','staff'],['foreign','b','owner']]){
         q.push(db.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
         q.push(db.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-hash',now,now,now+3600));
-        q.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role,now,now));
+        q.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
       }
+      q.push(db.prepare("UPDATE users SET display_name='Example Uploader' WHERE id='uploader'"));
       q.push(db.prepare("INSERT INTO employee_compliance_documents(id,business_id,user_id,document_type,status,file_url,file_name,submitted_at,created_at,updated_at) VALUES('one','a','employee','i9_direct','stored',?,'one.pdf',?,?,?)").bind('/api/documents/media/'+key,now,now,now));
       q.push(db.prepare("INSERT INTO employee_sensitive_record_audit(id,business_id,user_id,actor_user_id,action,metadata_json,created_at) VALUES('old','a','employee','owner','employee_i9_direct_uploaded','{}',?)").bind(now));
       await db.batch(q);await env.DOC_MEDIA.put(key,await pdfFile('one.pdf').arrayBuffer());return new Response('ok');
@@ -36,9 +38,24 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'i9-
     if(url.pathname==='/revoke'){await db.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return new Response('ok');}
     if(url.pathname==='/restore'){await db.exec("UPDATE sessions SET revoked_at=NULL WHERE id='owner-session'");return new Response('ok');}
     if(url.pathname==='/state')return Response.json(await db.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_records_exported'").first());
+    if(url.pathname==='/upload'){
+      const body=new FormData();body.set('file',pdfFile('new.pdf'));
+      const locals={DB:db,MEDIA_BUCKET:env.DOC_MEDIA,env:{...env,SENSITIVE_DATA_KEY:'isolated-i9-runtime-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},
+        businessId:'a',userId:'uploader',sessionId:'uploader-session'};
+      const result=await uploadCompletedI9(new Request(request.url,{method:'POST',body}),locals,'employee');
+      return Response.json({success:result.success||false,status:result.status||200});
+    }
+    if(url.pathname==='/retire-uploader'){
+      await db.exec("UPDATE users SET display_name='',email='',email_normalized='deleted:uploader',is_active=0,deleted_at=1 WHERE id='uploader'");return new Response('ok');
+    }
+    if(url.pathname==='/alter-upload'){
+      const row=await db.prepare("SELECT file_url FROM employee_compliance_documents WHERE i9_upload_audit_id IS NOT NULL LIMIT 1").first();
+      const key=row.file_url.replace('/api/documents/media/','');
+      await env.DOC_MEDIA.put(key,'%PDF-1.7 altered isolated content');return new Response('ok');
+    }
     const actor=url.searchParams.get('actor')||'owner',businessId=actor==='foreign'?'b':'a';
     const bucket={async get(key){const result=await env.DOC_MEDIA.get(key);if(pause){pause=false;waiting=true;for(let i=0;waiting&&i<1000;i++)await new Promise(resolve=>setTimeout(resolve,10));if(waiting)throw Error('pause timeout');}return result;}};
-    const locals={DB:db,env:{...env,DOC_MEDIA:bucket},businessId,userId:actor,sessionId:actor+'-session'};
+    const locals={DB:db,env:{...env,DOC_MEDIA:bucket,SENSITIVE_DATA_KEY:'isolated-i9-runtime-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture'},businessId,userId:actor,sessionId:actor+'-session'};
     return GET({locals,request,params:{id:'employee'},url});
   }};`},bundle:true,format:'esm',platform:'neutral',conditions:['workerd','browser','production'],mainFields:['module','main'],target:'es2022',write:false,external:['cloudflare:workers','node:crypto'],plugins:[{name:'fixture-env',setup(build){build.onResolve({filter:/^\$app\/env$/},()=>({path:'env',namespace:'fixture'}));build.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const dev=false;export const browser=false;export const building=false;'}));}}]});
 const mf=new Miniflare({host:'127.0.0.1',port:0,cf:false,telemetry:{enabled:false},workers:[{
@@ -58,5 +75,15 @@ try {
   assert.equal((await (await call('/waiting')).json()).waiting,true);
   await call('/revoke');await call('/release');assert.equal((await pending).status,409);
   assert.equal((await (await call('/state')).json()).n,1);
+  assert.equal((await call('/restore')).status,200);
+  assert.deepEqual(await (await call('/upload')).json(),{success:true,status:200});
+  await call('/retire-uploader');
+  const retained=await call('/export');assert.equal(retained.status,200);
+  const retainedFiles=unzipSync(new Uint8Array(await retained.arrayBuffer()));
+  assert.match(strFromU8(retainedFiles['activity.csv']),/Example Uploader/);
+  assert.match(strFromU8(retainedFiles['activity.csv']),/uploader@example\.invalid/);
+  assert.match(strFromU8(retainedFiles['index.csv']),/Matched/);
+  await call('/alter-upload');assert.equal((await call('/export')).status,503);
+  console.log('PASS actual Workers/D1/R2 upload checksum and encrypted actor history survive login retirement and reject an altered object');
   console.log('PASS actual Workers/D1/R2 I-9 archive, tenant denial, audit receipt and mid-read session revocation');
 } finally {await mf.dispose();}
