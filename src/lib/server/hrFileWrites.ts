@@ -23,7 +23,7 @@ WHERE bu.business_id = ? AND bu.user_id = ? AND COALESCE(bu.is_active, 1) = 1
   AND COALESCE(b.status, 'active') IN ('active', 'trialing', 'past_due', 'pending_payment')`;
 
 export async function readHrFileAuthority(db: D1, businessId: string, actor: string | null | undefined,
-  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records' | 'media' | 'media_template' | 'schedule' | 'permissions', targetUserId?: string) {
+  purpose: 'template' | 'i9' | 'self' | 'send' | 'people' | 'records' | 'records_edit' | 'media' | 'media_template' | 'schedule' | 'permissions', targetUserId?: string) {
   if (!actor) return null;
   const row = await db.prepare(authoritySql).bind(businessId, actor).first<{ proof: string }>();
   if (!row) return null;
@@ -35,9 +35,11 @@ export async function readHrFileAuthority(db: D1, businessId: string, actor: str
   const individual = overrides(state.individual);
   const capabilities = resolveBusinessCapabilities(state.role, state.template, individual, overrides(state.positionOverrides));
   const has = (capability: BusinessCapability) => capabilities.includes(capability);
-  const sensitive = actor === targetUserId || has('view_sensitive_employee_data') ||
+  const staffSensitive = has('view_sensitive_employee_data') ||
     (individual.view_sensitive_employee_data !== false && state.individual.some(([key, value]) => key === 'hr_sensitive_access' && value === 1));
+  const sensitive = actor === targetUserId || staffSensitive;
   const permitted = purpose === 'permissions' ? has('manage_permissions') : purpose === 'schedule' ? has('manage_schedule') : purpose === 'media' ? sensitive : purpose === 'media_template' ? has('view_sensitive_employee_data')
+    : purpose === 'records_edit' ? has('manage_people') && staffSensitive
     : purpose === 'records' ? has('view_people') && sensitive
     : purpose === 'people' ? has('admin_access') && has('manage_people')
     : purpose === 'self' ? actor === targetUserId : purpose === 'send'

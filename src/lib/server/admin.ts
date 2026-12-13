@@ -58,6 +58,7 @@ import {
   isBusinessAdminRole,
   ALL_BUSINESS_CAPABILITIES,
   defaultPermissionTemplateForRole,
+  effectiveAppRoleFromBusinessRole,
   hasBusinessCapability,
   normalizeBusinessRole,
   normalizePermissionTemplate,
@@ -1674,24 +1675,23 @@ function selectedPositionCapabilities(formData: FormData) {
   );
 }
 
-async function savePositionCapabilityOverrides(
+function planPositionCapabilityOverrides(
   db: D1,
   businessId: string,
   positionId: string,
   accountType: BusinessPosition['account_type'],
   selected: Set<BusinessCapability>,
-  locals: App.Locals
+  authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
+  current: BusinessCapabilityOverrides = {}
 ) {
-  const actorIsOwner = isOwnerRole(locals.businessRole);
-  if (!actorIsOwner && selected.has('manage_managers')) {
-    throw new Error('OWNER_MANAGER_PERMISSION_REQUIRED');
-  }
-  const actorCapabilities = new Set(locals.businessCapabilities ?? []);
+  const actorIsOwner = isOwnerRole(authority.role);
+  const actorCapabilities = new Set(authority.capabilities);
   const defaults = new Set(
     resolveBusinessCapabilities(accountType, defaultPermissionTemplateForRole(accountType))
   );
   const now = Math.floor(Date.now() / 1000);
-  const statements: Array<ReturnType<D1['prepare']>> = [];
+  const overrides: BusinessCapabilityOverrides = { ...current };
+  const operations: Array<(auditId: string) => ReturnType<D1['prepare']>> = [];
   for (const capability of ALL_BUSINESS_CAPABILITIES) {
     if (capability === 'manage_devices' && !isAppFeatureReleased('temps')) continue;
     if (!actorIsOwner && (capability === 'manage_managers' || !actorCapabilities.has(capability))) {
@@ -1699,23 +1699,25 @@ async function savePositionCapabilityOverrides(
     }
     const desired = selected.has(capability);
     if (desired === defaults.has(capability)) {
-      statements.push(
+      delete overrides[capability];
+      operations.push((auditId) =>
         db
           .prepare(
             `DELETE FROM business_position_permissions
-             WHERE business_id = ? AND position_id = ? AND permission_key = ?`
+             WHERE business_id = ? AND position_id = ? AND permission_key = ? AND ${hrFileWriteGuard}`
           )
-          .bind(businessId, positionId, capability)
+          .bind(businessId, positionId, capability, auditId)
       );
     } else {
-      statements.push(
+      overrides[capability] = desired;
+      operations.push((auditId) =>
         db
           .prepare(
             `
             INSERT INTO business_position_permissions (
               business_id, position_id, permission_key, is_enabled, updated_by, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}
             ON CONFLICT(business_id, position_id, permission_key) DO UPDATE SET
               is_enabled = excluded.is_enabled,
               updated_by = excluded.updated_by,
@@ -1727,13 +1729,14 @@ async function savePositionCapabilityOverrides(
             positionId,
             capability,
             desired ? 1 : 0,
-            locals.userId ?? null,
-            now
+            authority.actor,
+            now,
+            auditId
           )
       );
     }
   }
-  if (statements.length > 0) await db.batch(statements);
+  return { overrides, writes: (auditId: string) => operations.map((operation) => operation(auditId)) };
 }
 
 function canManageEmployeeRecords(locals: App.Locals) {
@@ -2004,8 +2007,7 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
         `
       )
       .bind(businessId, userId)
-      .first<EmployeePosPermissions>()
-      .catch(() => null),
+      .first<EmployeePosPermissions>(),
     db
       .prepare(
         `
@@ -2029,8 +2031,7 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
         `
       )
       .bind(businessId, userId)
-      .all<EmployeeCertification>()
-      .catch(() => ({ results: [] as EmployeeCertification[] })),
+      .all<EmployeeCertification>(),
     db
       .prepare(
         `
@@ -2051,8 +2052,7 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
         `
       )
       .bind(businessId, userId)
-      .all<EmployeeVerificationCheck>()
-      .catch(() => ({ results: [] as EmployeeVerificationCheck[] })),
+      .all<EmployeeVerificationCheck>(),
     db
       .prepare(
         `
@@ -2063,8 +2063,7 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
         `
       )
       .bind(businessId, userId, HR_SENSITIVE_PERMISSION)
-      .first<{ is_enabled: number }>()
-      .catch(() => null),
+      .first<{ is_enabled: number }>(),
     db
       .prepare(
         `
@@ -2082,8 +2081,7 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
         `
       )
       .bind(businessId, userId)
-      .all<EmployeeDocumentAccessAudit>()
-      .catch(() => ({ results: [] as EmployeeDocumentAccessAudit[] })),
+      .all<EmployeeDocumentAccessAudit>(),
     db
       .prepare(
         `
@@ -2096,7 +2094,6 @@ export async function loadEmployeeHrPosAccess(db: D1, userId: string, businessId
       )
       .bind(businessId, userId)
       .all<EmployeeComplianceDocument>()
-      .catch(() => ({ results: [] as EmployeeComplianceDocument[] }))
   ]);
 
   return {
@@ -5251,71 +5248,105 @@ export async function updateEmployeeEmploymentRecord(request: Request, locals: A
   return { success: true, message: 'Employment details saved.' };
 }
 
+// Capture only the membership and permission state needed to recompute shared login roles.
+const positionMembersSnapshotSql = `SELECT json_object(
+  'assigned', json((SELECT json_group_array(json(entry)) FROM (
+    SELECT json_array(user_id, role, COALESCE(is_active, 1), permission_template, updated_at) AS entry FROM business_users
+    WHERE business_id = ? AND position_id = ? ORDER BY user_id))),
+  'memberships', json((SELECT json_group_array(json(entry)) FROM (
+    SELECT json_object('user', bu.user_id, 'business', bu.business_id, 'role', bu.role,
+      'template', COALESCE(bp.base_template, bu.permission_template, bu.role, 'staff'),
+      'position', bp.id,
+      'individual', (SELECT json_group_array(json_array(permission_key, is_enabled)) FROM
+        (SELECT permission_key, is_enabled FROM employee_role_permissions
+         WHERE business_id = bu.business_id AND user_id = bu.user_id ORDER BY permission_key)),
+      'positionOverrides', (SELECT json_group_array(json_array(permission_key, is_enabled)) FROM
+        (SELECT permission_key, is_enabled FROM business_position_permissions
+         WHERE business_id = bu.business_id AND position_id = bp.id ORDER BY permission_key))) AS entry
+    FROM business_users bu
+    LEFT JOIN business_positions bp ON bp.id = bu.position_id AND bp.business_id = bu.business_id
+    WHERE COALESCE(bu.is_active, 1) = 1 AND bu.user_id IN (
+      SELECT user_id FROM business_users WHERE business_id = ? AND position_id = ?)
+    ORDER BY bu.user_id, bu.business_id)))
+) AS proof`;
+
+type PositionMembersSnapshot = {
+  assigned: [string, string, number, string | null, number | null][];
+  memberships: Array<{ user: string; business: string; role: string; template: string; position: string | null;
+    individual: [string, number][]; positionOverrides: [string, number][] }>;
+};
+
+function plannedPositionLoginRoles(snapshot: PositionMembersSnapshot, businessId: string, positionId: string,
+  accountType: BusinessPosition['account_type'], overrides: BusinessCapabilityOverrides) {
+  const roles = new Map(snapshot.assigned.map(([user]) => [user, 'user' as 'admin' | 'user']));
+  for (const membership of snapshot.memberships) {
+    const changed = membership.business === businessId && membership.position === positionId;
+    const role = changed ? accountType : membership.role;
+    const template = changed ? defaultPermissionTemplateForRole(accountType) : membership.template;
+    const capabilities = resolveBusinessCapabilities(role, template,
+      permissionOverridesFromSnapshot(membership.individual),
+      changed ? overrides : permissionOverridesFromSnapshot(membership.positionOverrides));
+    if (effectiveAppRoleFromBusinessRole(role, template, capabilities) === 'admin') roles.set(membership.user, 'admin');
+  }
+  return JSON.stringify(Array.from(roles));
+}
+
+function positionGrantError(accountType: BusinessPosition['account_type'], selected: Set<BusinessCapability>,
+  authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>, overrides: BusinessCapabilityOverrides) {
+  if (selected.has('manage_managers') && accountType !== 'manager') {
+    return 'Manage Managers can only be assigned to a manager position.';
+  }
+  if (isOwnerRole(authority.role)) return null;
+  const effective = resolveBusinessCapabilities(accountType, defaultPermissionTemplateForRole(accountType), {}, overrides);
+  if (effective.includes('manage_managers') || selected.has('manage_managers')) {
+    return 'Only the owner can grant Manage Managers access.';
+  }
+  const actorCapabilities = new Set(authority.capabilities);
+  if (effective.some((capability) => !actorCapabilities.has(capability)) ||
+      Array.from(selected).some((capability) => !actorCapabilities.has(capability))) {
+    return 'A position cannot grant access you do not hold.';
+  }
+  return null;
+}
+
 export async function createBusinessPosition(request: Request, locals: App.Locals) {
   requireAdmin(locals.userRole);
   if (!canManageUserPermissions(locals)) return fail(403, { error: 'Permission access required.' });
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'permissions');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'Permission access required.' });
   const formData = await request.formData();
   const name = formString(formData, 'name', 80);
   const description = formString(formData, 'description', 240);
   const accountType = normalizePositionAccountType(String(formData.get('account_type') ?? 'staff'));
   const selected = selectedPositionCapabilities(formData);
   if (!name) return fail(400, { error: 'Position name is required.' });
-  if (accountType === 'manager' && !canManageManagerAccounts(locals)) {
+  if (accountType === 'manager' && !isOwnerRole(authority.role) && !authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to create a manager position.' });
   }
-  if (selected.has('manage_managers') && accountType !== 'manager') {
-    return fail(400, { error: 'Manage Managers can only be assigned to a manager position.' });
-  }
-  if (!isOwnerRole(locals.businessRole) && selected.has('manage_managers')) {
-    return fail(403, { error: 'Only the owner can grant Manage Managers access.' });
-  }
-  const actorCapabilities = new Set(locals.businessCapabilities ?? []);
-  if (!isOwnerRole(locals.businessRole) && Array.from(selected).some((capability) => !actorCapabilities.has(capability))) {
-    return fail(403, { error: 'A position cannot grant access you do not hold.' });
-  }
-
   await ensureBusinessSchema(db);
   const positionId = crypto.randomUUID();
   const now = Math.floor(Date.now() / 1000);
-  try {
-    await db
-      .prepare(
-        `
-        INSERT INTO business_positions (
-          id, business_id, name, description, account_type, base_template,
-          is_active, sort_order, created_by, created_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, 1, 100, ?, ?, ?)
-        `
-      )
-      .bind(
-        positionId,
-        businessId,
-        name,
-        description,
-        accountType,
-        defaultPermissionTemplateForRole(accountType),
-        locals.userId ?? null,
-        now,
-        now
-      )
-      .run();
-  } catch (error) {
-    const message = error instanceof Error ? error.message.toLowerCase() : '';
-    if (message.includes('unique')) return fail(400, { error: 'That position already exists.' });
-    throw error;
-  }
-  await savePositionCapabilityOverrides(db, businessId, positionId, accountType, selected, locals);
-  await writeAuditLog(db, {
-    action: 'business_position_created',
-    request,
-    businessId,
-    actorUserId: locals.userId ?? null,
-    metadata: { positionId, name, accountType }
+  const plan = planPositionCapabilityOverrides(db, businessId, positionId, accountType, selected, authority);
+  const grantError = positionGrantError(accountType, selected, authority, plan.overrides);
+  if (grantError) return fail(grantError.startsWith('Manage Managers can') ? 400 : 403, { error: grantError });
+  const duplicate = await db.prepare(`SELECT 1 AS found FROM business_positions WHERE business_id = ? AND name = ? COLLATE NOCASE`)
+    .bind(businessId, name).first();
+  if (duplicate) return fail(400, { error: 'That position already exists.' });
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'business_position_created', metadata: { positionId, name, accountType },
+    condition: `NOT EXISTS (SELECT 1 FROM business_positions WHERE business_id = ? AND name = ? COLLATE NOCASE)`,
+    values: [businessId, name], writes: (auditId) => [
+      db.prepare(`INSERT INTO business_positions (id, business_id, name, description, account_type, base_template,
+        is_active, sort_order, created_by, created_at, updated_at)
+        SELECT ?, ?, ?, ?, ?, ?, 1, 100, ?, ?, ? WHERE ${hrFileWriteGuard}`)
+        .bind(positionId, businessId, name, description, accountType, defaultPermissionTemplateForRole(accountType),
+          authority.actor, now, now, auditId), ...plan.writes(auditId)]
   });
+  if (result === 'changed') return fail(409, { error: 'Your access or positions changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Position could not be saved. Please try again.' });
   return { success: true, message: 'Position created.' };
 }
 
@@ -5325,6 +5356,8 @@ export async function updateBusinessPosition(request: Request, locals: App.Local
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'permissions');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'Permission access required.' });
   const formData = await request.formData();
   const positionId = String(formData.get('position_id') ?? '').trim();
   const name = formString(formData, 'name', 80);
@@ -5332,88 +5365,66 @@ export async function updateBusinessPosition(request: Request, locals: App.Local
   const accountType = normalizePositionAccountType(String(formData.get('account_type') ?? 'staff'));
   const selected = selectedPositionCapabilities(formData);
   if (!positionId || !name) return fail(400, { error: 'Position and name are required.' });
-  const position = await loadTenantPosition(db, businessId, positionId);
-  if (!position) return fail(404, { error: 'Position not found.' });
-  if ((position.account_type === 'manager' || accountType === 'manager') && !canManageManagerAccounts(locals)) {
+  const [positionSnapshot, membersSnapshot] = await Promise.all([
+    db.prepare(assignablePositionSnapshotSql).bind(businessId, positionId).first<{ proof: string }>(),
+    db.prepare(positionMembersSnapshotSql).bind(businessId, positionId, businessId, positionId).first<{ proof: string }>()
+  ]);
+  if (!positionSnapshot || !membersSnapshot) return fail(404, { error: 'Position not found.' });
+  const position = JSON.parse(positionSnapshot.proof) as
+    Omit<BusinessPosition, 'capability_overrides' | 'effective_capabilities'> & { overrides: [string, number][] };
+  const members = JSON.parse(membersSnapshot.proof) as PositionMembersSnapshot;
+  if ((position.account_type === 'manager' || accountType === 'manager' || members.assigned.some(([, role]) => isManagerRole(role))) &&
+      !isOwnerRole(authority.role) && !authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to change a manager position.' });
   }
-  if (selected.has('manage_managers') && accountType !== 'manager') {
-    return fail(400, { error: 'Manage Managers can only be assigned to a manager position.' });
-  }
-  if (!isOwnerRole(locals.businessRole) && selected.has('manage_managers')) {
-    return fail(403, { error: 'Only the owner can grant Manage Managers access.' });
-  }
-  const selfAssignment = locals.userId
-    ? await db
-        .prepare(`SELECT 1 AS found FROM business_users WHERE business_id = ? AND user_id = ? AND position_id = ? LIMIT 1`)
-        .bind(businessId, locals.userId, positionId)
-        .first<{ found: number }>()
-    : null;
-  if (selfAssignment && !isOwnerRole(locals.businessRole)) {
+  if (members.assigned.some(([user]) => user === authority.actor) && !isOwnerRole(authority.role)) {
     return fail(403, { error: 'You cannot modify the position assigned to your own account.' });
   }
-  const actorCapabilities = new Set(locals.businessCapabilities ?? []);
-  if (!isOwnerRole(locals.businessRole) && Array.from(selected).some((capability) => !actorCapabilities.has(capability))) {
-    return fail(403, { error: 'A position cannot grant access you do not hold.' });
+  if (members.assigned.some(([, role]) => isOwnerRole(role))) {
+    return fail(409, { error: 'The owner cannot be changed through a position. Review the owner assignment first.' });
   }
-
   const now = Math.floor(Date.now() / 1000);
   const baseTemplate = defaultPermissionTemplateForRole(accountType);
-  try {
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE business_positions
-           SET name = ?, description = ?, account_type = ?, base_template = ?, updated_at = ?
-           WHERE id = ? AND business_id = ?`
-        )
-        .bind(name, description, accountType, baseTemplate, now, positionId, businessId),
-      db
-        .prepare(
-          `UPDATE business_users
-           SET role = ?, permission_template = ?, updated_at = ?
-           WHERE business_id = ? AND position_id = ?`
-        )
-        .bind(accountType, baseTemplate, now, businessId, positionId),
-      db
-        .prepare(
-          `UPDATE business_invites
-           SET role = ?, permission_template = ?, job_title = ?
-           WHERE business_id = ? AND position_id = ? AND used_at IS NULL AND revoked_at IS NULL`
-        )
-        .bind(accountType, baseTemplate, name, businessId, positionId),
-      db
-        .prepare(
-          `UPDATE employee_employment_records
-           SET job_title = ?, updated_at = ?, updated_by = ?
-           WHERE business_id = ? AND user_id IN (
-             SELECT user_id FROM business_users WHERE business_id = ? AND position_id = ?
-           )`
-        )
-        .bind(name, now, locals.userId ?? null, businessId, businessId, positionId)
-    ]);
-  } catch (error) {
-    const message = error instanceof Error ? error.message.toLowerCase() : '';
-    if (message.includes('unique')) return fail(400, { error: 'That position already exists.' });
-    throw error;
-  }
-  await savePositionCapabilityOverrides(db, businessId, positionId, accountType, selected, locals);
-  const assignedUsers = await db
-    .prepare(`SELECT user_id FROM business_users WHERE business_id = ? AND position_id = ?`)
-    .bind(businessId, positionId)
-    .all<{ user_id: string }>();
-  await Promise.all(
-    (assignedUsers.results ?? []).map((membership) =>
-      syncUserAppRoleFromMemberships(db, membership.user_id)
-    )
-  );
-  await writeAuditLog(db, {
-    action: 'business_position_updated',
-    request,
-    businessId,
-    actorUserId: locals.userId ?? null,
-    metadata: { positionId, name, accountType }
+  const plan = planPositionCapabilityOverrides(db, businessId, positionId, accountType, selected, authority,
+    permissionOverridesFromSnapshot(position.overrides));
+  const grantError = positionGrantError(accountType, selected, authority, plan.overrides);
+  if (grantError) return fail(grantError.startsWith('Manage Managers can') ? 400 : 403, { error: grantError });
+  const duplicate = await db.prepare(`SELECT 1 AS found FROM business_positions
+    WHERE business_id = ? AND name = ? COLLATE NOCASE AND id <> ?`).bind(businessId, name, positionId).first();
+  if (duplicate) return fail(400, { error: 'That position already exists.' });
+  const demotesManager = accountType !== 'manager' && members.assigned.some(([, role, active]) => active === 1 && isManagerRole(role));
+  const rolePlan = plannedPositionLoginRoles(members, businessId, positionId, accountType, plan.overrides);
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'business_position_updated', metadata: { positionId, name, accountType },
+    condition: `(${assignablePositionSnapshotSql}) IS ? AND (${positionMembersSnapshotSql}) IS ?
+      AND NOT EXISTS (SELECT 1 FROM business_positions WHERE business_id = ? AND name = ? COLLATE NOCASE AND id <> ?)
+      AND (? = 0 OR EXISTS (SELECT 1 FROM business_users bu JOIN users u ON u.id = bu.user_id
+        AND COALESCE(u.is_active, 1) = 1 WHERE bu.business_id = ? AND COALESCE(bu.is_active, 1) = 1
+        AND (bu.position_id IS NULL OR bu.position_id <> ?)
+        AND bu.role IN ('owner', 'admin', 'manager', 'general_manager', 'foh_manager', 'boh_manager', 'hourly_manager')))` ,
+    values: [businessId, positionId, positionSnapshot.proof, businessId, positionId, businessId, positionId,
+      membersSnapshot.proof, businessId, name, positionId, demotesManager ? 1 : 0, businessId, positionId],
+    writes: (auditId) => [
+      db.prepare(`UPDATE business_positions SET name = ?, description = ?, account_type = ?, base_template = ?, updated_at = ?
+        WHERE id = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+        .bind(name, description, accountType, baseTemplate, now, positionId, businessId, auditId),
+      db.prepare(`UPDATE business_users SET role = ?, permission_template = ?, updated_at = ?
+        WHERE business_id = ? AND position_id = ? AND ${hrFileWriteGuard}`)
+        .bind(accountType, baseTemplate, now, businessId, positionId, auditId),
+      db.prepare(`UPDATE business_invites SET role = ?, permission_template = ?, job_title = ?
+        WHERE business_id = ? AND position_id = ? AND used_at IS NULL AND revoked_at IS NULL AND ${hrFileWriteGuard}`)
+        .bind(accountType, baseTemplate, name, businessId, positionId, auditId),
+      db.prepare(`UPDATE employee_employment_records SET job_title = ?, updated_at = ?, updated_by = ?
+        WHERE business_id = ? AND user_id IN (SELECT user_id FROM business_users WHERE business_id = ? AND position_id = ?)
+        AND ${hrFileWriteGuard}`).bind(name, now, authority.actor, businessId, businessId, positionId, auditId),
+      ...plan.writes(auditId),
+      db.prepare(`WITH role_plan AS (SELECT json_extract(value, '$[0]') AS user_id, json_extract(value, '$[1]') AS app_role
+        FROM json_each(?)) UPDATE users SET role = (SELECT app_role FROM role_plan WHERE user_id = users.id)
+        WHERE id IN (SELECT user_id FROM role_plan) AND ${hrFileWriteGuard}`).bind(rolePlan, auditId)
+    ]
   });
+  if (result === 'changed') return fail(409, { error: 'Position, employee access, or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Position could not be saved. Please try again.' });
   return { success: true, message: 'Position updated.' };
 }
 
@@ -5423,25 +5434,28 @@ export async function toggleBusinessPosition(request: Request, locals: App.Local
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'permissions');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'Permission access required.' });
   const formData = await request.formData();
   const positionId = String(formData.get('position_id') ?? '').trim();
-  const position = positionId ? await loadTenantPosition(db, businessId, positionId) : null;
-  if (!position) return fail(404, { error: 'Position not found.' });
-  if (position.account_type === 'manager' && !canManageManagerAccounts(locals)) {
+  const snapshot = positionId ? await db.prepare(assignablePositionSnapshotSql)
+    .bind(businessId, positionId).first<{ proof: string }>() : null;
+  if (!snapshot) return fail(404, { error: 'Position not found.' });
+  const position = JSON.parse(snapshot.proof) as Omit<BusinessPosition, 'capability_overrides' | 'effective_capabilities'>;
+  if (position.account_type === 'manager' && !isOwnerRole(authority.role) && !authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to change a manager position.' });
   }
   const nextActive = position.is_active === 1 ? 0 : 1;
-  await db
-    .prepare(`UPDATE business_positions SET is_active = ?, updated_at = ? WHERE id = ? AND business_id = ?`)
-    .bind(nextActive, Math.floor(Date.now() / 1000), positionId, businessId)
-    .run();
-  await writeAuditLog(db, {
-    action: nextActive ? 'business_position_restored' : 'business_position_archived',
-    request,
-    businessId,
-    actorUserId: locals.userId ?? null,
-    metadata: { positionId, name: position.name }
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: nextActive ? 'business_position_restored' : 'business_position_archived',
+    metadata: { positionId, name: position.name },
+    condition: `(${assignablePositionSnapshotSql}) IS ?`, values: [businessId, positionId, snapshot.proof],
+    writes: (auditId) => [db.prepare(`UPDATE business_positions SET is_active = ?, updated_at = ?
+      WHERE id = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+      .bind(nextActive, Math.floor(Date.now() / 1000), positionId, businessId, auditId)]
   });
+  if (result === 'changed') return fail(409, { error: 'Position or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Position could not be saved. Please try again.' });
   return { success: true, message: nextActive ? 'Position restored.' : 'Position archived.' };
 }
 
@@ -5851,18 +5865,20 @@ export async function toggleScheduleDepartmentApproval(request: Request, locals:
   return { success: true, message: 'Schedule department assigned.' };
 }
 
-async function canManageEmployeeHrPos(db: D1, locals: App.Locals, businessId: string, targetUserId: string) {
-  if (canManageUserPermissions(locals)) return true;
-  return canAccessEmployeeSensitiveData(
-    db,
-    businessId,
-    locals.userId,
-    locals.businessRole,
-    targetUserId,
-    locals.businessPermissionTemplate,
-    locals.businessCapabilities
-  );
+type HrEditAuthority = NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>;
+
+function hrTargetHierarchyError(authority: HrEditAuthority, targetRole: string, targetUserId: string, permissions: boolean) {
+  const owner = isOwnerRole(authority.role);
+  if (isOwnerRole(targetRole) && (!owner || targetUserId !== authority.actor)) return 'Only the owner can manage the owner record.';
+  if (!owner && permissions && targetUserId === authority.actor) return 'You cannot change your own permissions.';
+  if (isManagerRole(targetRole) && !owner && !authority.capabilities.includes('manage_managers')) {
+    return 'Manage Managers access is required to change manager records.';
+  }
+  return null;
 }
+
+const hrRecordHoldGuard = `NOT EXISTS (SELECT 1 FROM privacy_record_holds h WHERE h.released_at IS NULL
+  AND ((h.scope = 'workspace' AND h.business_id = ?) OR (h.scope = 'user' AND h.user_id = ?)))`;
 
 function checkboxValue(formData: FormData, key: string, fallback = 0) {
   if (!formData.has(key)) return fallback;
@@ -5887,38 +5903,34 @@ function normalizeRecordStatus(value: FormDataEntryValue | null) {
 
 export async function saveEmployeePosPermissions(request: Request, locals: App.Locals) {
   requireAdmin(locals.userRole);
+  if (!canManageUserPermissions(locals)) return fail(403, { error: 'Permission access required.' });
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'permissions');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'Permission access required.' });
   const formData = await request.formData();
   const userId = String(formData.get('user_id') ?? '').trim();
   if (!userId) return fail(400, { error: 'Missing user id.' });
-  if (!(await userBelongsToBusiness(db, userId, businessId))) {
-    return fail(404, { error: 'Employee not found in this business.' });
-  }
-  if (!(await canManageEmployeeHrPos(db, locals, businessId, userId))) {
-    return fail(403, { error: 'HR access required.' });
-  }
-
+  const target = await db.prepare(employeeMembershipSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!target) return fail(404, { error: 'Employee not found in this business.' });
+  const [role] = JSON.parse(target.proof) as [string];
+  const hierarchyError = hrTargetHierarchyError(authority, role, userId, true);
+  if (hierarchyError) return fail(403, { error: hierarchyError });
+  const posSnapshotSql = `SELECT json_array(pos_external_id, can_clock_in, can_use_pos, can_open_cash_drawer,
+    can_refund, can_void, can_manager_override, updated_at, updated_by) AS proof
+    FROM employee_pos_permissions WHERE business_id = ? AND user_id = ?`;
+  const existing = await db.prepare(posSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
   const now = Math.floor(Date.now() / 1000);
   const posExternalId = String(formData.get('pos_external_id') ?? '').trim().slice(0, 120);
-  await db
-    .prepare(
-      `
-      INSERT INTO employee_pos_permissions (
-        business_id,
-        user_id,
-        pos_external_id,
-        can_clock_in,
-        can_use_pos,
-        can_open_cash_drawer,
-        can_refund,
-        can_void,
-        can_manager_override,
-        updated_at,
-        updated_by
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_pos_permissions_updated', targetUserId: userId, metadata: {},
+    condition: `(${employeeMembershipSnapshotSql}) IS ? AND (${posSnapshotSql}) IS ?`,
+    values: [businessId, userId, target.proof, businessId, userId, existing?.proof ?? null],
+    writes: auditId => [db.prepare(`INSERT INTO employee_pos_permissions (
+        business_id, user_id, pos_external_id, can_clock_in, can_use_pos, can_open_cash_drawer,
+        can_refund, can_void, can_manager_override, updated_at, updated_by
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}
       ON CONFLICT(business_id, user_id) DO UPDATE SET
         pos_external_id = excluded.pos_external_id,
         can_clock_in = excluded.can_clock_in,
@@ -5929,31 +5941,13 @@ export async function saveEmployeePosPermissions(request: Request, locals: App.L
         can_manager_override = excluded.can_manager_override,
         updated_at = excluded.updated_at,
         updated_by = excluded.updated_by
-      `
-    )
-    .bind(
-      businessId,
-      userId,
-      posExternalId,
-      checkboxValue(formData, 'can_clock_in'),
-      checkboxValue(formData, 'can_use_pos'),
-      checkboxValue(formData, 'can_open_cash_drawer'),
-      checkboxValue(formData, 'can_refund'),
-      checkboxValue(formData, 'can_void'),
-      checkboxValue(formData, 'can_manager_override'),
-      now,
-      locals.userId ?? null
-    )
-    .run();
-
-  await writeAuditLog(db, {
-    action: 'employee_pos_permissions_updated',
-    request,
-    businessId,
-    actorUserId: locals.userId ?? null,
-    targetUserId: userId
+      `).bind(businessId, userId, posExternalId, checkboxValue(formData, 'can_clock_in'),
+      checkboxValue(formData, 'can_use_pos'), checkboxValue(formData, 'can_open_cash_drawer'),
+      checkboxValue(formData, 'can_refund'), checkboxValue(formData, 'can_void'),
+      checkboxValue(formData, 'can_manager_override'), now, authority.actor, auditId)]
   });
-
+  if (result === 'changed') return fail(409, { error: 'Employee permissions or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'POS access could not be saved. Please try again.' });
   return { success: true, message: 'POS access saved.' };
 }
 
@@ -6005,22 +5999,23 @@ export async function addEmployeeCertification(request: Request, locals: App.Loc
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records_edit');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'HR editing access required.' });
   const formData = await request.formData();
   const userId = String(formData.get('user_id') ?? '').trim();
   const title = formString(formData, 'title', 160);
   if (!userId || !title) return fail(400, { error: 'Certification title is required.' });
-  if (!(await userBelongsToBusiness(db, userId, businessId))) {
-    return fail(404, { error: 'Employee not found in this business.' });
-  }
-  if (!(await canManageEmployeeHrPos(db, locals, businessId, userId))) {
-    return fail(403, { error: 'HR access required.' });
-  }
-
+  const target = await db.prepare(employeeMembershipSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!target) return fail(404, { error: 'Employee not found in this business.' });
+  const [role] = JSON.parse(target.proof) as [string];
+  const hierarchyError = hrTargetHierarchyError(authority, role, userId, false);
+  if (hierarchyError) return fail(403, { error: hierarchyError });
+  const certificationId = crypto.randomUUID();
   const now = Math.floor(Date.now() / 1000);
-  await db
-    .prepare(
-      `
-      INSERT INTO employee_certifications (
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_certification_added', targetUserId: userId,
+    metadata: { certificationId }, condition: `(${employeeMembershipSnapshotSql}) IS ?`,
+    values: [businessId, userId, target.proof], writes: auditId => [db.prepare(`INSERT INTO employee_certifications (
         id,
         business_id,
         user_id,
@@ -6036,11 +6031,9 @@ export async function addEmployeeCertification(request: Request, locals: App.Loc
         created_at,
         updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-    )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
     .bind(
-      crypto.randomUUID(),
+      certificationId,
       businessId,
       userId,
       formString(formData, 'certification_type', 80) || 'general',
@@ -6051,12 +6044,14 @@ export async function addEmployeeCertification(request: Request, locals: App.Loc
       dateToUnixSeconds(formData.get('expires_at')),
       normalizeRecordStatus(formData.get('status')),
       now,
-      locals.userId ?? null,
+      authority.actor,
       now,
-      now
-    )
-    .run();
-
+      now,
+      auditId
+    )]
+  });
+  if (result === 'changed') return fail(409, { error: 'Employee or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Certification could not be saved. Please try again.' });
   return { success: true, message: 'Certification added.' };
 }
 
@@ -6065,20 +6060,33 @@ export async function deleteEmployeeCertification(request: Request, locals: App.
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records_edit');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'HR editing access required.' });
   const formData = await request.formData();
   const certificationId = String(formData.get('certification_id') ?? '').trim();
   if (!certificationId) return fail(400, { error: 'Missing certification.' });
 
-  const row = await db
-    .prepare(`SELECT user_id FROM employee_certifications WHERE id = ? AND business_id = ? LIMIT 1`)
-    .bind(certificationId, businessId)
-    .first<{ user_id: string }>();
+  const certificationSql = `SELECT json_array(user_id, certification_type, title, issuer, certificate_number,
+    file_url, file_name, issued_at, expires_at, status, reviewed_at, reviewed_by, created_at, updated_at) AS proof
+    FROM employee_certifications WHERE id = ? AND business_id = ?`;
+  const row = await db.prepare(certificationSql).bind(certificationId, businessId).first<{ proof: string }>();
   if (!row) return fail(404, { error: 'Certification not found.' });
-  if (!(await canManageEmployeeHrPos(db, locals, businessId, row.user_id))) {
-    return fail(403, { error: 'HR access required.' });
-  }
-
-  await db.prepare(`DELETE FROM employee_certifications WHERE id = ? AND business_id = ?`).bind(certificationId, businessId).run();
+  const [userId] = JSON.parse(row.proof) as [string];
+  const target = await db.prepare(employeeMembershipSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!target) return fail(404, { error: 'Employee not found in this business.' });
+  const [role] = JSON.parse(target.proof) as [string];
+  const hierarchyError = hrTargetHierarchyError(authority, role, userId, false);
+  if (hierarchyError) return fail(403, { error: hierarchyError });
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_certification_deleted', targetUserId: userId,
+    metadata: { certificationId },
+    condition: `(${employeeMembershipSnapshotSql}) IS ? AND (${certificationSql}) IS ? AND ${hrRecordHoldGuard}`,
+    values: [businessId, userId, target.proof, certificationId, businessId, row.proof, businessId, userId],
+    writes: auditId => [db.prepare(`DELETE FROM employee_certifications WHERE id = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+      .bind(certificationId, businessId, auditId)]
+  });
+  if (result === 'changed') return fail(409, { error: 'The record, its hold, or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Certification could not be removed. Please try again.' });
   return { success: true, message: 'Certification removed.' };
 }
 
@@ -6087,22 +6095,23 @@ export async function addEmployeeVerificationCheck(request: Request, locals: App
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records_edit');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'HR editing access required.' });
   const formData = await request.formData();
   const userId = String(formData.get('user_id') ?? '').trim();
   const checkType = formString(formData, 'check_type', 100);
   if (!userId || !checkType) return fail(400, { error: 'Check type is required.' });
-  if (!(await userBelongsToBusiness(db, userId, businessId))) {
-    return fail(404, { error: 'Employee not found in this business.' });
-  }
-  if (!(await canManageEmployeeHrPos(db, locals, businessId, userId))) {
-    return fail(403, { error: 'HR access required.' });
-  }
-
+  const target = await db.prepare(employeeMembershipSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!target) return fail(404, { error: 'Employee not found in this business.' });
+  const [role] = JSON.parse(target.proof) as [string];
+  const hierarchyError = hrTargetHierarchyError(authority, role, userId, false);
+  if (hierarchyError) return fail(403, { error: hierarchyError });
+  const checkId = crypto.randomUUID();
   const now = Math.floor(Date.now() / 1000);
-  await db
-    .prepare(
-      `
-      INSERT INTO employee_verification_checks (
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_verification_added', targetUserId: userId,
+    metadata: { checkId }, condition: `(${employeeMembershipSnapshotSql}) IS ?`,
+    values: [businessId, userId, target.proof], writes: auditId => [db.prepare(`INSERT INTO employee_verification_checks (
         id,
         business_id,
         user_id,
@@ -6117,11 +6126,9 @@ export async function addEmployeeVerificationCheck(request: Request, locals: App
         created_at,
         updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-    )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
     .bind(
-      crypto.randomUUID(),
+      checkId,
       businessId,
       userId,
       checkType,
@@ -6131,12 +6138,14 @@ export async function addEmployeeVerificationCheck(request: Request, locals: App
       now,
       null,
       now,
-      locals.userId ?? null,
+      authority.actor,
       now,
-      now
-    )
-    .run();
-
+      now,
+      auditId
+    )]
+  });
+  if (result === 'changed') return fail(409, { error: 'Employee or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Verification could not be saved. Please try again.' });
   return { success: true, message: 'Verification added.' };
 }
 
@@ -6145,47 +6154,52 @@ export async function updateEmployeeVerificationCheck(request: Request, locals: 
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
+  const authority = await readHrFileAuthority(db, businessId, locals.userId, 'records_edit');
+  if (!authority || !locals.sessionId) return fail(403, { error: 'HR editing access required.' });
   const formData = await request.formData();
   const checkId = String(formData.get('check_id') ?? '').trim();
   const status = normalizeRecordStatus(formData.get('status'));
   if (!checkId) return fail(400, { error: 'Missing verification check.' });
 
-  const row = await db
-    .prepare(`SELECT user_id FROM employee_verification_checks WHERE id = ? AND business_id = ? LIMIT 1`)
-    .bind(checkId, businessId)
-    .first<{ user_id: string }>();
+  const checkSql = `SELECT json_array(user_id, check_type, status, provider_reference, result_summary,
+    requested_at, completed_at, reviewed_at, reviewed_by, created_at, updated_at) AS proof
+    FROM employee_verification_checks WHERE id = ? AND business_id = ?`;
+  const row = await db.prepare(checkSql).bind(checkId, businessId).first<{ proof: string }>();
   if (!row) return fail(404, { error: 'Verification check not found.' });
-  if (!(await canManageEmployeeHrPos(db, locals, businessId, row.user_id))) {
-    return fail(403, { error: 'HR access required.' });
-  }
-
+  const [userId] = JSON.parse(row.proof) as [string];
+  const target = await db.prepare(employeeMembershipSnapshotSql).bind(businessId, userId).first<{ proof: string }>();
+  if (!target) return fail(404, { error: 'Employee not found in this business.' });
+  const [role] = JSON.parse(target.proof) as [string];
+  const hierarchyError = hrTargetHierarchyError(authority, role, userId, false);
+  if (hierarchyError) return fail(403, { error: hierarchyError });
   const now = Math.floor(Date.now() / 1000);
-  await db
-    .prepare(
-      `
-      UPDATE employee_verification_checks
+  const result = await commitHrFileWrite(db, request, authority, {
+    sessionId: locals.sessionId, action: 'employee_verification_updated', targetUserId: userId, metadata: { checkId },
+    condition: `(${employeeMembershipSnapshotSql}) IS ? AND (${checkSql}) IS ? AND ${hrRecordHoldGuard}`,
+    values: [businessId, userId, target.proof, checkId, businessId, row.proof, businessId, userId],
+    writes: auditId => [db.prepare(`UPDATE employee_verification_checks
       SET status = ?,
           result_summary = ?,
           completed_at = CASE WHEN ? IN ('approved', 'complete', 'failed') THEN COALESCE(completed_at, ?) ELSE completed_at END,
           reviewed_at = ?,
           reviewed_by = ?,
           updated_at = ?
-      WHERE id = ? AND business_id = ?
-      `
-    )
+      WHERE id = ? AND business_id = ? AND ${hrFileWriteGuard}`)
     .bind(
       status,
       formMultilineString(formData, 'result_summary', 500),
       status,
       now,
       now,
-      locals.userId ?? null,
+      authority.actor,
       now,
       checkId,
-      businessId
-    )
-    .run();
-
+      businessId,
+      auditId
+    )]
+  });
+  if (result === 'changed') return fail(409, { error: 'The record, its hold, or your access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Verification could not be saved. Please try again.' });
   return { success: true, message: 'Verification updated.' };
 }
 

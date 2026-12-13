@@ -12,7 +12,9 @@ const config=JSON.parse(readFileSync('wrangler.jsonc','utf8'));
 const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-lifecycle-runtime.ts',contents:`
   import {submitEmployeeOnboardingItem,submitEmployeeOnboardingPacket,approveEmployeeOnboardingPackage,
     returnEmployeeOnboardingPackage,sendEmployeeOnboardingPackage,installStandardEmployeeOnboardingTemplate,
-    deleteEmployeeOnboardingTemplateItem,uploadCompletedI9,updateEmployeeEmploymentRecord} from './src/lib/server/admin.ts';
+    deleteEmployeeOnboardingTemplateItem,uploadCompletedI9,updateEmployeeEmploymentRecord,updateBusinessPosition,
+    saveEmployeePosPermissions,addEmployeeCertification,deleteEmployeeCertification,
+    addEmployeeVerificationCheck,updateEmployeeVerificationCheck} from './src/lib/server/admin.ts';
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pauseNext=false,waiting=false;
   export default {async fetch(request,bindings) {
@@ -24,6 +26,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     const env={...bindings,DB:db,SENSITIVE_DATA_KEY:'isolated-lifecycle-runtime-encryption-key-only-value',SENSITIVE_DATA_KEY_VERSION:'fixture',APP_BASE_URL:'https://criminiops.com'};
     const employee={DB:db,env,MEDIA_BUCKET:bindings.DOC_MEDIA,userId:'employee',sessionId:'employee-session',businessId:'a',businessRole:'staff',businessPermissionTemplate:'staff',userRole:'user'};
     const owner={...employee,userId:'owner',sessionId:'owner-session',businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin',businessName:'a'};
+    const limited={...employee,userId:'limited',sessionId:'limited-session',businessCapabilities:['admin_access','view_people','manage_specials'],userRole:'admin'};
     const post=(fields,files={})=>{const body=new FormData();for(const [key,value]of Object.entries(fields))body.set(key,String(value));for(const [key,value]of Object.entries(files))body.set(key,value);return new Request(request.url,{method:'POST',body});};
     const pdf=pdfFile;
     const latest=()=>db.prepare("SELECT id,status,version FROM employee_onboarding_packages WHERE business_id='a' AND user_id='employee' ORDER BY version DESC,updated_at DESC,id DESC LIMIT 1").first();
@@ -32,11 +35,12 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     if(path==='/setup') {
       await raw.batch(${JSON.stringify(schema)}.map(sql=>raw.prepare(sql)));const rows=[];
       for(const id of ['a','b'])rows.push(raw.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
-      for(const [id,business,role]of [['owner','a','owner'],['employee','a','staff'],['other','a','staff'],['foreign','b','owner']]){
+      for(const [id,business,role]of [['owner','a','owner'],['employee','a','staff'],['other','a','staff'],['limited','a','staff'],['foreign','b','owner']]){
         rows.push(raw.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
         rows.push(raw.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-fixture',now,now,now+3600));
         rows.push(raw.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role,now,now));
       }
+      for(const permission of ['view_people','manage_specials'])rows.push(raw.prepare("INSERT INTO employee_role_permissions(business_id,user_id,permission_key,is_enabled,updated_at) VALUES('a','limited',?,1,?)").bind(permission,now));
       rows.push(raw.prepare("INSERT INTO employee_profiles(business_id,user_id,real_name,updated_at) VALUES('a','employee','Previous name',?)").bind(now));
       rows.push(raw.prepare("INSERT INTO employee_profiles(business_id,user_id,real_name,updated_at) VALUES('b','foreign','PRIVATE OTHER RESTAURANT',?)").bind(now));
       rows.push(raw.prepare("INSERT INTO employee_onboarding_packages(id,business_id,user_id,status,sent_at,updated_at) VALUES('packet','a','employee','in_progress',?,?)").bind(now,now));
@@ -57,6 +61,43 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     if(path==='/release'){waiting=false;return Response.json({ok:true});}
     if(path==='/revoke-session'){await raw.exec("UPDATE sessions SET revoked_at=1 WHERE id='owner-session'");return Response.json({ok:true});}
     if(path==='/restore-session'){await raw.exec("UPDATE sessions SET revoked_at=NULL WHERE id='owner-session'");return Response.json({ok:true});}
+    if(path==='/position-setup'){
+      await raw.batch([
+        raw.prepare("INSERT INTO business_positions(id,business_id,name,account_type,base_template,created_at,updated_at) VALUES('fixture-position','a','Team','staff','staff',?,?)").bind(now,now),
+        raw.prepare("UPDATE business_users SET position_id='fixture-position' WHERE business_id='a' AND user_id='employee'"),
+        raw.prepare("INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES('b','employee','manager','general_manager',?,?)").bind(now,now)
+      ]);return Response.json({ok:true});
+    }
+    if(path==='/position-other-change'){await raw.exec("UPDATE business_users SET role='staff',permission_template='staff' WHERE business_id='b' AND user_id='employee'");return Response.json({ok:true});}
+    if(path==='/position-fail'){await raw.exec("CREATE TRIGGER fixture_position_role_failure BEFORE UPDATE OF role ON users WHEN NEW.id='employee' BEGIN SELECT RAISE(ABORT,'isolated position failure');END");return Response.json({ok:true});}
+    if(path==='/position-clear'){await raw.exec('DROP TRIGGER IF EXISTS fixture_position_role_failure');return Response.json({ok:true});}
+    if(path==='/position'){
+      const result=await updateBusinessPosition(post({position_id:'fixture-position',name:url.searchParams.get('name')||'Updated Team',account_type:'staff'}),owner);
+      return Response.json({status:result.status||200,success:result.success||false});
+    }
+    if(path==='/position-inspect')return Response.json({
+      position:await raw.prepare("SELECT name FROM business_positions WHERE id='fixture-position'").first(),
+      other:await raw.prepare("SELECT role,permission_template FROM business_users WHERE business_id='b' AND user_id='employee'").first(),
+      login:await raw.prepare("SELECT role FROM users WHERE id='employee'").first(),
+      audits:(await raw.prepare("SELECT action FROM account_audit_logs WHERE action='business_position_updated'").all()).results
+    });
+    if(path==='/hr-hold-add'){await raw.prepare("INSERT INTO privacy_record_holds(id,scope,business_id,reason_code,created_at,created_by) VALUES('fixture-hold','workspace','a','legal',?,'owner')").bind(now).run();return Response.json({ok:true});}
+    if(path==='/hr-hold-release'){await raw.exec("UPDATE privacy_record_holds SET released_at=1,released_by='owner' WHERE id='fixture-hold'");return Response.json({ok:true});}
+    if(path==='/hr-record'){
+      const who=url.searchParams.get('actor')==='limited'?limited:owner,target=url.searchParams.get('target')||'employee',action=url.searchParams.get('action');let result;
+      if(action==='pos')result=await saveEmployeePosPermissions(post({user_id:target,can_manager_override:'1'}),who);
+      if(action==='add-cert')result=await addEmployeeCertification(post({user_id:target,title:'Fixture'}),who);
+      if(action==='add-check')result=await addEmployeeVerificationCheck(post({user_id:target,check_type:'Fixture'}),who);
+      if(action==='delete-cert'){const row=await raw.prepare("SELECT id FROM employee_certifications WHERE business_id='a' AND user_id='employee' LIMIT 1").first();result=await deleteEmployeeCertification(post({certification_id:row.id}),who);}
+      if(action==='update-check'){const row=await raw.prepare("SELECT id FROM employee_verification_checks WHERE business_id='a' AND user_id='employee' LIMIT 1").first();result=await updateEmployeeVerificationCheck(post({check_id:row.id,status:'approved'}),who);}
+      return Response.json({status:result.status||200,success:result.success||false});
+    }
+    if(path==='/hr-record-inspect')return Response.json({
+      certs:(await raw.prepare("SELECT id FROM employee_certifications WHERE business_id='a' AND user_id='employee'").all()).results,
+      checks:(await raw.prepare("SELECT id,status FROM employee_verification_checks WHERE business_id='a' AND user_id='employee'").all()).results,
+      limitedPos:(await raw.prepare("SELECT count(*) n FROM employee_pos_permissions WHERE business_id='a' AND user_id='limited'").first()).n,
+      audits:(await raw.prepare("SELECT action FROM account_audit_logs WHERE action LIKE 'employee_certification_%' OR action LIKE 'employee_verification_%' OR action='employee_pos_permissions_updated'").all()).results
+    });
     if(path==='/employment'){
       const result=await updateEmployeeEmploymentRecord(post({user_id:'employee',employment_status:url.searchParams.get('status')||'active'}),owner);
       return Response.json({status:result.status||200,success:result.success||false});
@@ -146,5 +187,30 @@ try{
   const savedEmployment=await request('/inspect');assert.equal(savedEmployment.employment.employment_status,'active');
   assert.equal(savedEmployment.audits.filter(row=>row.action==='employee_employment_record_updated').length,1);
   console.log('PASS actual Workers/D1 employment record save and audit reject mid-commit session revocation');
+  await request('/position-setup');
+  assert.equal((await request('/position?name=Initial')).success,true);
+  const positionBefore=await request('/position-inspect');assert.equal(positionBefore.other.role,'manager');
+  assert.equal(positionBefore.login.role,'admin');assert.equal(positionBefore.audits.length,1);
+  assert.equal((await paused('/position?name=Revoked',async()=>{await request('/revoke-session');})).status,409);
+  assert.deepEqual(await request('/position-inspect'),positionBefore);await request('/restore-session');
+  assert.equal((await paused('/position?name=Stale',async()=>{await request('/position-other-change');})).status,409);
+  let positionState=await request('/position-inspect');assert.equal(positionState.position.name,'Initial');assert.equal(positionState.other.role,'staff');assert.equal(positionState.audits.length,1);
+  await request('/position-fail');assert.equal((await request('/position?name=Rollback')).status,503);
+  assert.deepEqual(await request('/position-inspect'),positionState);await request('/position-clear');
+  assert.equal((await request('/position?name=Saved')).success,true);positionState=await request('/position-inspect');
+  assert.equal(positionState.position.name,'Saved');assert.equal(positionState.other.role,'staff');assert.equal(positionState.login.role,'user');assert.equal(positionState.audits.length,2);
+  console.log('PASS actual Workers/D1 position updates reject revoked/stale authority and roll back all writes on failure');
+  for(const action of ['pos','add-cert','add-check'])assert.equal((await request('/hr-record?actor=limited&target=limited&action='+action)).status,403);
+  assert.equal((await request('/hr-record?target=foreign&action=add-cert')).status,404);
+  for(const action of ['pos','add-cert','add-check'])assert.equal((await request('/hr-record?action='+action)).success,true);
+  const hrBefore=await request('/hr-record-inspect');assert.equal(hrBefore.limitedPos,0);assert.equal(hrBefore.audits.length,3);
+  assert.equal((await paused('/hr-record?action=update-check',async()=>{await request('/revoke-session');})).status,409);
+  assert.deepEqual(await request('/hr-record-inspect'),hrBefore);await request('/restore-session');
+  assert.equal((await paused('/hr-record?action=delete-cert',async()=>{await request('/hr-hold-add');})).status,409);
+  assert.equal((await request('/hr-record?action=update-check')).status,409);assert.deepEqual(await request('/hr-record-inspect'),hrBefore);
+  await request('/hr-hold-release');assert.equal((await request('/hr-record?action=update-check')).success,true);
+  assert.equal((await request('/hr-record?action=delete-cert')).success,true);
+  const hrAfter=await request('/hr-record-inspect');assert.equal(hrAfter.certs.length,0);assert.equal(hrAfter.checks[0].status,'approved');assert.equal(hrAfter.audits.length,5);
+  console.log('PASS actual Workers/D1 HR edits enforce permissions, tenant scope, live sessions, holds and atomic audit');
   console.log('PASS actual Workers/D1/R2: four-form packet, independent employer I-9 upload, encrypted profile, official PDF uploads, immutable accepted/replacement versions, installation and save/review races, atomic failure rollback and tenant preservation');
 }finally{await runtime.dispose();}

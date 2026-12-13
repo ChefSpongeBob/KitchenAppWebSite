@@ -114,6 +114,11 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 	if (canReadSensitiveProfile && (!sensitiveAuthority || !locals.sessionId)) {
 		throw error(403, 'Employee record access required.');
 	}
+	const permissionAuthority = !sensitiveAuthority && canManagePermissions
+		? await readHrFileAuthority(db, businessId, locals.userId, 'permissions') : null;
+	if (!sensitiveAuthority && canManagePermissions && (!permissionAuthority || !locals.sessionId)) {
+		throw error(403, 'Employee record access required.');
+	}
 
 	const requestedSection = (url.searchParams.get('section') ?? 'profile').trim() as EmployeeSection;
 	let activeSection: EmployeeSection = employeeSections.includes(requestedSection)
@@ -126,6 +131,14 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 	if (activeSection === 'access' && !canManagePermissions) activeSection = 'profile';
 
 	const targetRole = normalizeBusinessRole(employee.role);
+	const canManageTargetHr = targetRole === 'owner'
+		? actorIsOwner && employee.id === locals.userId
+		: targetRole !== 'manager' || actorIsOwner || canManageManagers;
+	const hrEditAuthority = canManagePeople && canManageTargetHr
+		? await readHrFileAuthority(db, businessId, locals.userId, 'records_edit') : null;
+	const canEditHrRecords = Boolean(hrEditAuthority && canReadSensitiveProfile);
+	const canManageHrPos = canManagePermissions && canManageTargetHr &&
+		(actorIsOwner || employee.id !== locals.userId);
 	const canEditPermissions =
 		canManagePermissions &&
 		targetRole !== 'owner' &&
@@ -184,7 +197,9 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 				})
 			: Promise.resolve({ package: null, items: [], i9Verification: null }),
 		shouldLoadHrRecords
-			? loadEmployeeHrPosAccess(db, employee.id, businessId)
+			? loadEmployeeHrPosAccess(db, employee.id, businessId).catch(() => {
+					throw error(503, 'Employee records are temporarily unavailable. Please try again.');
+				})
 			: Promise.resolve(null),
 		canManagePermissions ? loadBusinessPositions(db, businessId, true) : Promise.resolve([])
 	]);
@@ -210,6 +225,13 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 			sessionId: locals.sessionId, targetUserId: employee.id, action: 'employee_onboarding_page_read',
 			condition: 'EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)',
 			values: [businessId, employee.id], metadata: { view: 'employee_record', section: activeSection }
+		});
+		if (access !== 'saved') throw error(access === 'changed' ? 409 : 503, 'Employee record access changed or is unavailable.');
+	} else if (permissionAuthority && locals.sessionId) {
+		const access = await confirmHrMediaRead(db, request, permissionAuthority, {
+			sessionId: locals.sessionId,
+			condition: 'EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)',
+			values: [businessId, employee.id]
 		});
 		if (access !== 'saved') throw error(access === 'changed' ? 409 : 503, 'Employee record access changed or is unavailable.');
 	}
@@ -239,8 +261,8 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		canReviewOnboarding,
 		canManageOnboarding,
 		canManageScheduleAssignments,
-		canEditHrRecords: canManagePeople && canReadSensitiveProfile,
-		canManageHrPos: canReadSensitiveProfile || canManagePermissions,
+		canEditHrRecords,
+		canManageHrPos,
 		canManagePermissions,
 		positions: positions.filter((position) => position.is_active === 1 || position.id === employee.position_id),
 		departments,
