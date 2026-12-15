@@ -34,6 +34,7 @@ import {
 	saveUserScheduleRoleAccess
 } from '#lib/server/schedules.ts';
 import { canAccessEmployeeSensitiveData } from '#lib/server/sensitive.ts';
+import { readI9ActivityPage } from '#lib/server/i9Activity.ts';
 import {
 	ALL_BUSINESS_CAPABILITIES,
 	hasBusinessCapability,
@@ -209,6 +210,14 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 	if (recordOffset === null || correctionOffset === null) throw error(400, 'Invalid record page.');
 	const packetRecords = canReadSensitiveProfile && activeSection === 'documents'
 		? await listEmployeeHrPackets(db, businessId, employee.id, recordOffset) : null;
+	let i9Activity = null;
+	if (activeSection === 'documents' && url.searchParams.has('i9_activity')) {
+		if (!canReadSensitiveProfile) throw error(403, 'HR record access required.');
+		const result = await readI9ActivityPage(locals, request, employee.id, url.searchParams.get('i9_activity') ?? '');
+		if (result.status !== 200) throw error(result.status, result.status === 409
+			? 'This record or your access changed. Refresh to continue.' : 'I-9 activity unavailable.');
+		i9Activity = { cursor: result.cursor, next: result.next, count: result.count };
+	}
 	const packageId = url.searchParams.get('packet');
 	let packetRecord = null;
 	if (packageId && activeSection === 'documents') {
@@ -224,7 +233,9 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		const access = await confirmHrMediaRead(db, request, sensitiveAuthority, {
 			sessionId: locals.sessionId, targetUserId: employee.id, action: 'employee_onboarding_page_read',
 			condition: 'EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)',
-			values: [businessId, employee.id], metadata: { view: 'employee_record', section: activeSection }
+			values: [businessId, employee.id], metadata: { view: 'employee_record', section: activeSection },
+			i9Actor: activeSection === 'documents' && hrPos?.complianceDocuments.some((document) => document.document_type === 'i9_direct')
+				? { env: locals.env } : undefined
 		});
 		if (access !== 'saved') throw error(access === 'changed' ? 409 : 503, 'Employee record access changed or is unavailable.');
 	} else if (permissionAuthority && locals.sessionId) {
@@ -237,6 +248,7 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 	}
 	return {
 		packetRecords,
+		i9Activity,
 		packetRecord,
 		recordPage: recordOffset / 50,
 		correctionPage: correctionOffset / 50,

@@ -256,6 +256,13 @@ await check('employee records page reports unavailable HR data instead of a fals
   const request=new Request('https://criminiops.com/admin/users/employee?section=documents');
   await assert.rejects(()=>page.load({locals:t.owner,params:{id:'employee'},url:new URL(request.url),request}),error=>error.status===503);
 });
+await check('employee records page opens a tenant-scoped I-9 activity page',async t=>{
+  const page=t.load('src/routes/admin/users/[id]/+page.server.ts');
+  const request=new Request('https://criminiops.com/admin/users/employee?section=documents&i9_activity=start');
+  const result=await page.load({locals:t.owner,params:{id:'employee'},url:new URL(request.url),request});
+  assert.equal(result.activeSection,'documents');assert.ok(result.i9Activity.cursor);assert.equal(result.i9Activity.next,null);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_activity_viewed'").get().n,1);
+});
 await check('non-sensitive employee access page rejects a session revoked during loading',async t=>{
   t.insert('employee_role_permissions',{business_id:'a',user_id:'manager',permission_key:'view_sensitive_employee_data',is_enabled:0,updated_at:now});
   const manager={...t.owner,userId:'manager',sessionId:'manager-session',businessRole:'manager',businessPermissionTemplate:'general_manager'};
@@ -282,15 +289,23 @@ await check('manager review rejects a session revoked before the transaction',as
   assert.equal(t.sqlite.prepare("SELECT status FROM employee_onboarding_packages WHERE id='packet'").get().status,'submitted');
 });
 await check('onboarding page sends no data if its session is revoked before the read receipt',async t=>{
-  const prepare=t.db.prepare;t.db.prepare=sql=>{if(sql.includes('SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE'))t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='employee-session'");return prepare(sql);};
+  const prepare=t.db.prepare;let interrupted=false;t.db.prepare=sql=>{const statement=prepare(sql);
+    if(sql.includes('INSERT INTO employee_sensitive_record_audit')&&sql.includes('WHERE')){
+      const run=statement.run;statement.run=async()=>{interrupted=true;t.sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='employee-session'");return run();};
+    }return statement;};
   const page=t.load('src/routes/onboarding/+page.server.ts');
   await assert.rejects(()=>page.load({locals:t.employee,request:new Request('https://criminiops.com/onboarding')}),error=>error.status===409);
+  assert.equal(interrupted,true);assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_page_read'").get().n,0);
 });
 await check('manager employee-record page sends no data if permission changes before the read receipt',async t=>{
-  const prepare=t.db.prepare;t.db.prepare=sql=>{if(sql.includes('SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE'))t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return prepare(sql);};
+  const prepare=t.db.prepare;let interrupted=false;t.db.prepare=sql=>{const statement=prepare(sql);
+    if(sql.includes('INSERT INTO employee_sensitive_record_audit')&&sql.includes('WHERE')){
+      const run=statement.run;statement.run=async()=>{interrupted=true;t.sqlite.exec("UPDATE business_users SET is_active=0 WHERE user_id='owner'");return run();};
+    }return statement;};
   const page=t.load('src/routes/admin/users/[id]/+page.server.ts');
   const request=new Request('https://criminiops.com/admin/users/employee?section=documents');
   await assert.rejects(()=>page.load({locals:t.owner,params:{id:'employee'},url:new URL(request.url),request}),error=>error.status===409);
+  assert.equal(interrupted,true);assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_page_read'").get().n,0);
 });
 await check('HR access toggle respects the owner hierarchy and cannot grant access to oneself',async t=>{
   const request=id=>formRequest({user_id:id});

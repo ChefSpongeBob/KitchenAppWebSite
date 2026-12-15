@@ -162,6 +162,7 @@
 	export let data: {
 		packetRecords: Awaited<ReturnType<typeof listEmployeeHrPackets>> | null;
 		packetRecord: Extract<Awaited<ReturnType<typeof readEmployeeHrPacket>>, { status: 200 }> | null;
+		i9Activity: { cursor: string; next: string | null; count: number } | null;
 		recordPage: number;
 		correctionPage: number;
 		activeSection: EmployeeSection;
@@ -858,6 +859,16 @@
 				{#if data.hrPos.complianceDocuments.some((doc) => doc.document_type === 'i9_direct')}
 					<p class="section-note">I-9 retention: {#if data.i9Retention.kind === 'current'}retain throughout employment{:else if data.i9Retention.kind === 'minimum'}federal minimum through {formatEmploymentDate(data.i9Retention.until ?? '')}{:else}check employment start and end dates{/if}. Other rules or holds may require longer retention.</p>
 					<a href={`/admin/users/${encodeURIComponent(data.employee.id)}/i9-records.zip`}>Download saved I-9 PDFs and selected activity</a>
+					<div id="i9-activity" class="record-row">
+						{#if data.i9Activity}
+							<span>{data.i9Activity.count} activity entries</span>
+							<a href={`/admin/users/${encodeURIComponent(data.employee.id)}/i9-records.zip?activity=${encodeURIComponent(data.i9Activity.cursor)}`}>Download activity</a>
+							{#if data.i9Activity.next}<a href={`${sectionHref('documents')}&i9_activity=${encodeURIComponent(data.i9Activity.next)}#i9-activity`}>Next activity</a>{/if}
+							<a href={`${sectionHref('documents')}#i9-activity`}>Close</a>
+						{:else}
+							<a href={`${sectionHref('documents')}&i9_activity=start#i9-activity`}>I-9 activity</a>
+						{/if}
+					</div>
 				{/if}
 				<div class="record-list">
 					{#each data.hrPos.complianceDocuments as document}<div class="record-row">

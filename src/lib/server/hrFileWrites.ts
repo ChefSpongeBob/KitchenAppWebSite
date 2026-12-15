@@ -2,6 +2,7 @@ import { ALL_BUSINESS_CAPABILITIES, resolveBusinessCapabilities,
   type BusinessCapability, type BusinessCapabilityOverrides } from '#lib/server/permissions.ts';
 import { hashedAuditValue, getRequestIpAddress } from '#lib/server/security.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
+import { i9ActorIdentitySql, prepareI9ActorEvidence } from '#lib/server/i9AuditEvidence.ts';
 
 type D1 = App.RuntimeEnv['DB'];
 
@@ -64,21 +65,30 @@ export async function confirmHrMediaRead(db: D1, request: Request,
   authority: NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>,
   options: { sessionId: string; targetUserId?: string; condition: string; values: (string | number | null)[];
     action?: 'employee_onboarding_media_read' | 'employee_onboarding_page_read';
-    metadata?: Record<string, unknown> }) {
-  const guard = `(${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`;
+    metadata?: Record<string, unknown>; i9Actor?: { env: Partial<App.RuntimeEnv> | undefined } }) {
+  let guard = `(${authoritySql}) IS ? AND ${liveHrSessionSql} AND (${options.condition})`;
   const values = [authority.businessId, authority.actor, authority.proof, options.sessionId, authority.actor, ...options.values];
   try {
     if (!options.targetUserId) {
       const row = await db.prepare(`SELECT 1 AS allowed WHERE ${guard}`).bind(...values).first<{ allowed: number }>();
       return row ? 'saved' : 'changed';
     }
+    const id = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
+    const action = options.action ?? 'employee_onboarding_media_read', metadata = JSON.stringify(options.metadata ?? {});
+    let evidence: string | null = null;
+    if (options.i9Actor) {
+      const prepared = await prepareI9ActorEvidence(db, options.i9Actor.env, authority.businessId, options.targetUserId,
+        authority.actor, id, action, now, metadata);
+      evidence = prepared.encrypted;
+      guard += ` AND (${i9ActorIdentitySql}) IS ?`;
+      values.push(authority.actor, prepared.proof);
+    }
     const result = await db.prepare(`INSERT INTO employee_sensitive_record_audit
-      (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard}`)
-      .bind(crypto.randomUUID(), authority.businessId, options.targetUserId, authority.actor,
-        options.action ?? 'employee_onboarding_media_read',
+      (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at, i9_evidence_json)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard}`)
+      .bind(id, authority.businessId, options.targetUserId, authority.actor, action,
         await hashedAuditValue(getRequestIpAddress(request)), await hashedAuditValue(request.headers.get('user-agent')),
-        JSON.stringify(options.metadata ?? {}), Math.floor(Date.now() / 1000), ...values).run();
+        metadata, now, evidence, ...values).run();
     return result.meta?.changes ? 'saved' : 'changed';
   } catch {
     logOperationalError({ event: 'hr_media_read_failed', businessId: authority.businessId, metadata: { phase: 'commit' } });

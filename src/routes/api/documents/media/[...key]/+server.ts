@@ -322,7 +322,8 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
     const outcome = await confirmHrMediaRead(locals.DB, request, onboardingAccess.authority, {
       sessionId: locals.sessionId!, targetUserId: record?.user_id, condition: onboardingAccess.condition,
       values: onboardingAccess.values, metadata: record ? { keyType: 'employee_onboarding', packageId: record.package_id,
-        recordKind: record.record_kind, recordId: record.record_id } : undefined
+        recordKind: record.record_kind, recordId: record.record_id } : undefined,
+      i9Actor: record?.record_kind === 'direct_i9' ? { env: locals.env } : undefined
     });
     if (outcome !== 'saved') {
       if (outcome === 'changed') return new Response('Access or document changed. Refresh and try again.',

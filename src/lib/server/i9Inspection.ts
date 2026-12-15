@@ -1,7 +1,7 @@
 import { strToU8, zipSync } from 'fflate/browser';
 import { csvEscape } from '#lib/server/csv.ts';
 import { commitHrFileWrite, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
-import { decryptI9UploadEvidence, type I9UploadEvidence } from '#lib/server/i9AuditEvidence.ts';
+import { i9ActorIdentitySql, prepareI9ActorEvidence, readI9AuditIdentity, type I9UploadEvidence } from '#lib/server/i9AuditEvidence.ts';
 
 type DB = App.RuntimeEnv['DB'];
 type DocumentRow = [string, string, string, number | null, number, number, string | null];
@@ -17,13 +17,17 @@ const documentProof = `SELECT json_group_array(json_array(id,file_url,file_name,
 const auditProof = `SELECT json_group_array(json_array(id,action,actor_user_id,actor_name,created_at,metadata_json,i9_evidence_json)) AS proof FROM (
   SELECT a.id,a.action,a.actor_user_id,u.display_name AS actor_name,a.created_at,a.metadata_json,a.i9_evidence_json
   FROM employee_sensitive_record_audit a LEFT JOIN users u ON u.id = a.actor_user_id
-  WHERE a.business_id = ? AND a.user_id = ? AND (a.action IN ('employee_i9_direct_uploaded','employee_i9_records_exported')
+  WHERE a.business_id = ? AND a.user_id = ? AND (a.action GLOB 'employee_i9_*' OR a.i9_evidence_json IS NOT NULL
     OR (a.action = 'employee_onboarding_media_read' AND json_extract(CASE WHEN json_valid(a.metadata_json)
       THEN a.metadata_json ELSE '{}' END, '$.recordKind') = 'direct_i9')
     OR (a.action = 'employee_onboarding_page_read' AND json_extract(CASE WHEN json_valid(a.metadata_json)
       THEN a.metadata_json ELSE '{}' END, '$.view') = 'employee_record' AND json_extract(CASE WHEN json_valid(a.metadata_json)
       THEN a.metadata_json ELSE '{}' END, '$.section') = 'documents'))
   ORDER BY a.created_at,a.id LIMIT 2001)`;
+const selectedUploadProof = `SELECT json_group_array(json_array(id,action,actor_user_id,actor_name,created_at,metadata_json,i9_evidence_json)) AS proof FROM (
+  SELECT a.id,a.action,a.actor_user_id,u.display_name AS actor_name,a.created_at,a.metadata_json,a.i9_evidence_json
+  FROM employee_sensitive_record_audit a LEFT JOIN users u ON u.id = a.actor_user_id
+  WHERE a.business_id = ? AND a.user_id = ? AND a.id = ?)`;
 const csv = (rows: unknown[][]) => '\uFEFF' + rows.map(row => row.map(csvEscape).join(',')).join('\r\n') + '\r\n';
 const timestamp = (value: number | null) => value ? new Date(value * 1000).toISOString() : '';
 
@@ -37,6 +41,11 @@ function documentKey(url: string, businessId: string) {
 }
 
 export async function createI9InspectionExport(locals: App.Locals, request: Request, userId: string, selectedId: string | null) {
+  try { return await createI9InspectionExportChecked(locals, request, userId, selectedId); }
+  catch { return { status: 503 as const }; }
+}
+
+async function createI9InspectionExportChecked(locals: App.Locals, request: Request, userId: string, selectedId: string | null) {
   const db: DB | undefined = locals.DB, businessId = locals.businessId;
   if (!db || !businessId || !locals.userId || !locals.sessionId) return { status: 401 as const };
   if (!userId || userId.length > 128 || (selectedId !== null && (!selectedId || selectedId.length > 128))) return { status: 400 as const };
@@ -48,11 +57,17 @@ export async function createI9InspectionExport(locals: App.Locals, request: Requ
   const bucket = locals.env.DOC_MEDIA;
   if (!bucket) return { status: 503 as const };
   const documents = await db.prepare(documentProof).bind(businessId, userId, selectedId, selectedId).first<{ proof: string }>();
-  const activity = await db.prepare(auditProof).bind(businessId, userId).first<{ proof: string }>();
-  const rows = JSON.parse(documents?.proof ?? '[]') as DocumentRow[];
-  const audit = JSON.parse(activity?.proof ?? '[]') as AuditRow[];
+  if (!documents || typeof documents.proof !== 'string') return { status: 503 as const };
+  const rows = JSON.parse(documents.proof) as DocumentRow[];
   if (!rows.length) return { status: 404 as const };
-  if (rows.length > MAX_DOCUMENTS || audit.length > MAX_AUDIT) return { status: 413 as const };
+  if (rows.length > MAX_DOCUMENTS) return { status: 413 as const };
+  // Individual downloads verify the linked upload evidence without loading an unrelated, potentially huge history.
+  const activitySql = selectedId ? selectedUploadProof : auditProof;
+  const activityValues = selectedId ? [businessId, userId, rows[0][6]] : [businessId, userId];
+  const activity = await db.prepare(activitySql).bind(...activityValues).first<{ proof: string }>();
+  if (!activity || typeof activity.proof !== 'string') return { status: 503 as const };
+  const audit = JSON.parse(activity.proof) as AuditRow[];
+  if (audit.length > MAX_AUDIT) return { status: 413 as const };
   const files: Record<string, Uint8Array> = {};
   const index: unknown[][] = [['Record ID', 'Uploaded file name', 'Uploaded at UTC', 'Archive file', 'SHA-256', 'Upload checksum']];
   let total = 0;
@@ -60,13 +75,13 @@ export async function createI9InspectionExport(locals: App.Locals, request: Requ
     const evidenceByDocument = new Map<string, { eventId: string; evidence: I9UploadEvidence }>();
     const auditRows: unknown[][] = [];
     for (const [id, action, actor, name, time, details, encrypted] of audit) {
-      let identity: I9UploadEvidence | null = null;
+      let identity: Awaited<ReturnType<typeof readI9AuditIdentity>> | null = null;
       if (encrypted) {
-        identity = await decryptI9UploadEvidence(locals.env, businessId, userId, id, encrypted);
-        const metadata = JSON.parse(details) as { recordId?: unknown };
-        if (identity.action !== action || identity.createdAt !== time || identity.documentId !== metadata.recordId ||
-            (actor !== null && identity.actorId !== actor) || evidenceByDocument.has(identity.documentId)) return { status: 503 as const };
-        evidenceByDocument.set(identity.documentId, { eventId: id, evidence: identity });
+        identity = await readI9AuditIdentity(locals.env, businessId, userId, id, encrypted, action, actor, time, details);
+        if (identity.upload) {
+          if (evidenceByDocument.has(identity.upload.documentId)) return { status: 503 as const };
+          evidenceByDocument.set(identity.upload.documentId, { eventId: id, evidence: identity.upload });
+        }
       }
       auditRows.push([id, action, identity?.actorId ?? actor, identity?.actorName || name,
         identity?.actorEmail ?? '', timestamp(time), details]);
@@ -92,23 +107,29 @@ export async function createI9InspectionExport(locals: App.Locals, request: Requ
     }
     files['index.csv'] = strToU8(csv(index));
     files['activity.csv'] = strToU8(csv([
-      ['Event ID', 'Action', 'Actor ID', 'Actor name', 'Actor account at upload', 'Time UTC', 'Details'],
+      ['Event ID', 'Action', 'Actor ID', 'Actor name', 'Actor account when recorded', 'Time UTC', 'Details'],
       ...auditRows
     ]));
-    files['read-me.txt'] = strToU8('This archive contains direct-uploaded I-9 PDFs and selected related activity for one employee. Other documents, identity copies and activity are not included. This export is recorded separately. Where recorded, the upload checksum is compared with the exported bytes. Older uploads may not have a recorded checksum. A matching checksum does not prove a form is complete, authentic, or legally compliant.');
+    files['read-me.txt'] = strToU8(selectedId
+      ? 'This archive contains one direct-uploaded I-9 PDF and, if recorded, its upload event. It does not include the full activity history, other documents or identity copies. This export is recorded separately. Where recorded, the upload checksum is compared with the exported bytes. Older uploads may not have a recorded checksum. A matching checksum does not prove a form is complete, authentic, or legally compliant.'
+      : 'This archive contains direct-uploaded I-9 PDFs and selected related activity for one employee. Other documents, identity copies and activity are not included. This export is recorded separately. Where recorded, the upload checksum is compared with the exported bytes. Older uploads may not have a recorded checksum. A matching checksum does not prove a form is complete, authentic, or legally compliant.');
     const archive = zipSync(files, { level: 0 });
     if (archive.byteLength > MAX_ARCHIVE_BYTES) return { status: 413 as const };
+    const eventId = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
+    const metadata = { recordCount: rows.length, selectedId };
+    const actorEvidence = await prepareI9ActorEvidence(db, locals.env, businessId, userId, authority.actor,
+      eventId, 'employee_i9_records_exported', now, JSON.stringify(metadata));
     const outcome = await commitHrFileWrite(db, request, authority, {
-      sessionId: locals.sessionId, action: 'employee_i9_records_exported', targetUserId: userId,
-      metadata: { recordCount: rows.length, selectedId },
-      condition: `(SELECT proof FROM (${documentProof})) IS ? AND (SELECT proof FROM (${auditProof})) IS ?
-        AND EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?)`,
-      values: [businessId, userId, selectedId, selectedId, documents?.proof ?? '[]',
-        businessId, userId, activity?.proof ?? '[]', businessId, userId],
+      sessionId: locals.sessionId, createdAt: now, action: 'employee_i9_records_exported', targetUserId: userId,
+      metadata,
+      condition: `(SELECT proof FROM (${documentProof})) IS ? AND (SELECT proof FROM (${activitySql})) IS ?
+        AND EXISTS (SELECT 1 FROM business_users WHERE business_id = ? AND user_id = ?) AND (${i9ActorIdentitySql}) IS ?`,
+      values: [businessId, userId, selectedId, selectedId, documents.proof,
+        ...activityValues, activity.proof, businessId, userId, authority.actor, actorEvidence.proof],
       writes: id => [db.prepare(`INSERT INTO employee_sensitive_record_audit
-        (id,business_id,user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at)
-        SELECT ?,business_id,target_user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at
-        FROM account_audit_logs WHERE id = ?`).bind(crypto.randomUUID(), id)]
+        (id,business_id,user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at,i9_evidence_json)
+        SELECT ?,business_id,target_user_id,actor_user_id,action,ip_hash,user_agent_hash,metadata_json,created_at,?
+        FROM account_audit_logs WHERE id = ?`).bind(eventId, actorEvidence.encrypted, id)]
     });
     return outcome === 'saved' ? { status: 200 as const, archive } : { status: outcome === 'changed' ? 409 as const : 503 as const };
   } catch {
