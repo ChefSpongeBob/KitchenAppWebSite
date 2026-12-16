@@ -18,6 +18,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'acc
   import {messages} from '#lib/server/email.ts';
   import {archiveTemperatureReadings,cleanupTemperatureArchives} from './src/lib/server/temperatureArchive.ts';
   import {cleanupChecklistHistory} from './src/lib/server/checklistHistory.ts';
+  import {cleanupExpiredRejectedWhiteboardIdeas,deleteWhiteboard} from './src/lib/server/admin.ts';
   import {cleanupOperationalEvents} from './src/lib/server/operationalEvents.ts';
   const form=fields=>{const data=new FormData();for(const[key,value]of Object.entries(fields))data.set(key,String(value));return data;};
   const key='businesses/a/employee-onboarding/employee/original.pdf';
@@ -85,13 +86,38 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'acc
         const heldEvents=await cleanupOperationalEvents(db,'a',250,now);
         const removed=await cleanupTemperatureArchives(bindings.DOC_MEDIA,db,now);
         await cleanupChecklistHistory(db,now);
+        for(const business of ['a','b']){
+          await db.batch([
+            db.prepare("INSERT INTO whiteboard_posts(id,business_id,content,created_at,updated_at) VALUES(?,?,'Synthetic',?,?)").bind('whiteboard-'+business,business,old,old),
+            db.prepare("INSERT INTO whiteboard_review(post_id,business_id,status,reviewed_at) VALUES(?,?,'rejected',?)").bind('whiteboard-'+business,business,old),
+            db.prepare("INSERT INTO whiteboard_votes(post_id,business_id,user_id,created_at) VALUES(?,?,'operator',?)").bind('whiteboard-'+business,business,old)
+          ]);
+        }
+        await cleanupExpiredRejectedWhiteboardIdeas(db,'a');
+        await cleanupExpiredRejectedWhiteboardIdeas(db,'b');
+        const whiteboard=(await db.prepare("SELECT business_id FROM whiteboard_posts WHERE id LIKE 'whiteboard-%' ORDER BY business_id").all()).results;
+        const whiteboardVotes=(await db.prepare("SELECT business_id FROM whiteboard_votes WHERE post_id LIKE 'whiteboard-%' ORDER BY business_id").all()).results;
+        for(const business of ['a','b']){
+          await db.batch([
+            db.prepare("INSERT INTO whiteboard_posts(id,business_id,content,created_at,updated_at) VALUES(?,?,'Synthetic manual',?,?)").bind('manual-'+business,business,old,old),
+            db.prepare("INSERT INTO whiteboard_review(post_id,business_id,status,reviewed_at) VALUES(?,?,'approved',?)").bind('manual-'+business,business,old),
+            db.prepare("INSERT INTO whiteboard_votes(post_id,business_id,user_id,created_at) VALUES(?,?,'operator',?)").bind('manual-'+business,business,old)
+          ]);
+        }
+        const removeWhiteboard=(business,id)=>deleteWhiteboard(new Request('https://fixture.example.invalid/admin',{method:'POST',body:form({id})}),
+          {...locals('owner'),businessId:business,businessRole:'owner',businessPermissionTemplate:'owner',userRole:'admin'});
+        const manualBlocked=await removeWhiteboard('a','manual-a');
+        const manualForeign=await removeWhiteboard('b','manual-a');
+        const manualDeleted=await removeWhiteboard('b','manual-b');
+        const manualRemaining=(await db.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='manual-a'").first()).n;
         const held=(await db.prepare("SELECT business_id FROM checklist_completed_runs ORDER BY business_id").all()).results;
         const objects=(await bindings.DOC_MEDIA.list({prefix:'temperature-reports/'})).objects.map(o=>o.key);
         await db.prepare("UPDATE privacy_record_holds SET released_at=? WHERE id='runtime-hold'").bind(now).run();
+        const manualReleased=await removeWhiteboard('a','manual-a');
         const released=await cleanupTemperatureArchives(bindings.DOC_MEDIA,db,now);
         const releasedEvents=await cleanupOperationalEvents(db,'a',250,now);
         await cleanupChecklistHistory(db,now);
-        return Response.json({removed,held,objects,released,heldEvents,releasedEvents,attempts:(await db.prepare('SELECT COUNT(*) n FROM operational_event_delivery_attempts').first()).n,remaining:(await db.prepare('SELECT COUNT(*) n FROM checklist_completed_runs').first()).n});
+        return Response.json({removed,held,objects,released,heldEvents,releasedEvents,whiteboard,whiteboardVotes,manualBlocked:manualBlocked.status,manualForeign:manualForeign.status,manualDeleted:manualDeleted.success,manualRemaining,manualReleased:manualReleased.success,attempts:(await db.prepare('SELECT COUNT(*) n FROM operational_event_delivery_attempts').first()).n,remaining:(await db.prepare('SELECT COUNT(*) n FROM checklist_completed_runs').first()).n});
       }
       if(path==='/transfer'){
         await beginOwnershipTransfer(locals('owner'),request,form({business_id:'a',email:'incoming@example.invalid',password:${JSON.stringify(password)}}),'https://criminiops.com');
@@ -135,6 +161,9 @@ try{
   assert.equal(expiry.objects.length,1);assert.ok(expiry.objects[0].endsWith('/a.csv'));
   assert.equal(expiry.released,1);assert.equal(expiry.remaining,0);
   assert.equal(expiry.heldEvents,0);assert.equal(expiry.releasedEvents,1);assert.equal(expiry.attempts,0);
+  assert.deepEqual(expiry.whiteboard,[{business_id:'a'}]);assert.deepEqual(expiry.whiteboardVotes,[{business_id:'a'}]);
+  assert.equal(expiry.manualBlocked,409);assert.equal(expiry.manualForeign,404);assert.equal(expiry.manualDeleted,true);assert.equal(expiry.manualRemaining,1);assert.equal(expiry.manualReleased,true);
+  console.log('PASS actual Workers/D1: automatic and manual whiteboard cleanup respect held, unheld, foreign and released restaurants');
   console.log('PASS actual Workers/D1/R2: workspace holds pause CSV/checklist expiration, isolate restaurants, and release resumes cleanup');
   console.log('PASS actual Workers/D1/R2: password/email verification, account erasure rollback, retained HR/file access, two-party ownership and isolation; no production requests or real emails');
 }finally{await runtime.dispose();}

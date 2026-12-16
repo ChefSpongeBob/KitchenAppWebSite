@@ -73,6 +73,7 @@ import {
   type ItemAttachment
 } from '#lib/server/itemAttachments.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
+import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
 import { normalizeFormText, normalizePlainTextInput } from '#lib/server/inputSanitizer.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
@@ -3745,25 +3746,13 @@ export async function cleanupExpiredRejectedWhiteboardIdeas(db: D1, businessId: 
   lastWhiteboardCleanupAtByBusiness.set(businessId, now);
 
   const cutoff = now - 60 * 60 * 24 * 7;
-  const rejected = await db
-    .prepare(
-      `
-      SELECT post_id
-      FROM whiteboard_review
-      WHERE status = 'rejected'
-        AND COALESCE(reviewed_at, 0) < ?
-        AND business_id = ?
-      ORDER BY COALESCE(reviewed_at, 0) ASC
-      LIMIT ?
-      `
-    )
-    .bind(cutoff, businessId, WHITEBOARD_CLEANUP_BATCH_SIZE)
-    .all<{ post_id: string }>();
-
-  for (const row of rejected.results ?? []) {
-    await db.prepare(`DELETE FROM whiteboard_review WHERE post_id = ? AND business_id = ?`).bind(row.post_id, businessId).run();
-    await db.prepare(`DELETE FROM whiteboard_posts WHERE id = ? AND business_id = ?`).bind(row.post_id, businessId).run();
-  }
+  await db.prepare(`
+    DELETE FROM whiteboard_posts WHERE business_id = ?
+      AND id IN (SELECT post_id FROM whiteboard_review
+        WHERE status = 'rejected' AND COALESCE(reviewed_at, 0) < ? AND business_id = ?
+        ORDER BY COALESCE(reviewed_at, 0) ASC LIMIT ?)
+      AND ${workspaceExpiryAllowed('whiteboard_posts.business_id')}
+  `).bind(businessId, cutoff, businessId, WHITEBOARD_CLEANUP_BATCH_SIZE).run();
 }
 
 export async function loadAdminDocuments(db: D1, businessId: string) {
@@ -4838,12 +4827,15 @@ export async function deleteWhiteboard(request: Request, locals: App.Locals) {
   const id = String(formData.get('id') ?? '');
   if (!id) return fail(400, { error: 'Missing whiteboard id.' });
 
-  const results = await db.batch([
-    db.prepare(`DELETE FROM whiteboard_votes WHERE post_id = ? AND business_id = ?`).bind(id, businessId),
-    db.prepare(`DELETE FROM whiteboard_review WHERE post_id = ? AND business_id = ?`).bind(id, businessId),
-    db.prepare(`DELETE FROM whiteboard_posts WHERE id = ? AND business_id = ?`).bind(id, businessId)
-  ]);
-  if (!results[2].meta.changes) return fail(404, { error: 'Idea not found.' });
+  const result = await db.prepare(`DELETE FROM whiteboard_posts
+    WHERE id = ? AND business_id = ? AND ${workspaceExpiryAllowed('whiteboard_posts.business_id')}`)
+    .bind(id, businessId).run();
+  if (!result.meta.changes) {
+    const existing = await db.prepare('SELECT id FROM whiteboard_posts WHERE id = ? AND business_id = ?')
+      .bind(id, businessId).first<{ id: string }>();
+    return existing ? fail(409, { error: 'This idea cannot be removed while records are on hold.' })
+      : fail(404, { error: 'Idea not found.' });
+  }
 
   return { success: true };
 }

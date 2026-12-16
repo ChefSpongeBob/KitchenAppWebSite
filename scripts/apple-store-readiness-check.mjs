@@ -18,7 +18,7 @@ function expectExists(path, label) {
   checks.push({ ok: existsSync(resolve(root, path)), label, detail: path });
 }
 
-expect('capacitor.config.json', 'Capacitor packages the final secure iOS app shell', (source) => {
+expect('capacitor.config.json', 'Capacitor iOS source configuration includes the expected app and transport settings', (source) => {
   const config = JSON.parse(source);
   return config.appId === 'com.nexusnorthsystems.crimini' &&
     config.appName === 'Crimini' &&
@@ -50,16 +50,16 @@ expect('ios/App/App.xcodeproj/project.pbxproj', 'iOS privacy manifest is bundled
   source.includes('PrivacyInfo.xcprivacy in Resources')
 );
 
-expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS privacy manifest declares app data collection without tracking', (source) =>
-  source.includes('NSPrivacyTracking') &&
-  source.includes('<false/>') &&
-  source.includes('NSPrivacyCollectedDataTypes') &&
-  source.includes('NSPrivacyCollectedDataTypeEmailAddress') &&
-  source.includes('NSPrivacyCollectedDataTypeSensitiveInfo') &&
-  source.includes('NSPrivacyCollectedDataTypeOtherFinancialInfo') &&
-  source.includes('NSPrivacyCollectedDataTypeDeviceID') &&
-  source.includes('NSPrivacyCollectedDataTypePurposeAppFunctionality')
-);
+expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS privacy manifest source includes a no-tracking declaration and selected data categories', (source) => {
+  const declarations = [...source.matchAll(/<key>\s*NSPrivacyTracking\s*<\/key>\s*<(true|false)\s*\/>/g)];
+  return declarations.length === 1 && declarations[0][1] === 'false' &&
+    source.includes('NSPrivacyCollectedDataTypes') &&
+    source.includes('NSPrivacyCollectedDataTypeEmailAddress') &&
+    source.includes('NSPrivacyCollectedDataTypeSensitiveInfo') &&
+    source.includes('NSPrivacyCollectedDataTypeOtherFinancialInfo') &&
+    source.includes('NSPrivacyCollectedDataTypeDeviceID') &&
+    source.includes('NSPrivacyCollectedDataTypePurposeAppFunctionality');
+});
 
 expect('src/routes/+layout.svelte', 'public footer links Apple review URLs', (source) =>
   source.includes('href="/support"') &&
@@ -97,4 +97,4 @@ if (failed.length) {
   process.exit(1);
 }
 
-console.log('\nApple Store readiness check passed.');
+console.log('\nApple Store source checks passed. A signed archive, store disclosures and real provider flows still require validation.');

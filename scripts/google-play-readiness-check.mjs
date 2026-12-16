@@ -18,7 +18,7 @@ function expectExists(path, label) {
   checks.push({ ok: existsSync(resolve(root, path)), label, detail: path });
 }
 
-expect('capacitor.config.json', 'Capacitor packages the final secure Android app shell', (source) => {
+expect('capacitor.config.json', 'Capacitor Android source configuration includes the expected app and transport settings', (source) => {
   const config = JSON.parse(source);
   return config.appId === 'com.nexusnorthsystems.crimini' &&
     config.appName === 'Crimini' &&
@@ -40,13 +40,16 @@ expect('android/app/build.gradle', 'Android package namespace versioning and Pla
   source.includes('com.android.billingclient:billing')
 );
 
-expect('android/variables.gradle', 'Android SDK targets are Play-ready', (source) =>
-  /minSdkVersion\s*=\s*24/.test(source) &&
-  /compileSdkVersion\s*=\s*(3[5-9]|[4-9]\d)/.test(source) &&
-  /targetSdkVersion\s*=\s*(3[5-9]|[4-9]\d)/.test(source)
-);
+expect('android/variables.gradle', 'Android SDK source targets the current Play minimum API 36', (source) => {
+  const min = [...source.matchAll(/^[\t ]*minSdkVersion[\t ]*=[\t ]*(\d+)[\t ]*\r?$/gm)];
+  const compile = [...source.matchAll(/^[\t ]*compileSdkVersion[\t ]*=[\t ]*(\d+)[\t ]*\r?$/gm)];
+  const target = [...source.matchAll(/^[\t ]*targetSdkVersion[\t ]*=[\t ]*(\d+)[\t ]*\r?$/gm)];
+  return min.length === 1 && compile.length === 1 && target.length === 1 &&
+    Number(min[0][1]) === 24 && Number(target[0][1]) >= 36 &&
+    Number(compile[0][1]) >= Number(target[0][1]);
+});
 
-expect('android/app/src/main/AndroidManifest.xml', 'Android release manifest disables risky debug-era behavior', (source) =>
+expect('android/app/src/main/AndroidManifest.xml', 'Android manifest source includes selected transport and backup restrictions', (source) =>
   source.includes('android:usesCleartextTraffic="false"') &&
   source.includes('android:allowBackup="false"') &&
   source.includes('android:fullBackupContent="false"') &&
@@ -66,7 +69,7 @@ expectExists('src/routes/privacy/+page.svelte', 'privacy policy URL route exists
 expectExists('src/routes/support/+page.svelte', 'support URL route exists');
 expectExists('src/routes/account-deletion/+page.svelte', 'account deletion URL route exists');
 
-expect('src/routes/privacy/+page.svelte', 'Google Play privacy disclosure matches account employee billing and device data', (source) =>
+expect('src/routes/privacy/+page.svelte', 'Privacy page source includes account employee billing and device sections', (source) =>
   source.includes('Employee and onboarding data') &&
   source.includes('Billing data') &&
   source.includes('Device and technical data') &&
@@ -74,7 +77,7 @@ expect('src/routes/privacy/+page.svelte', 'Google Play privacy disclosure matche
   source.includes('Account Deletion')
 );
 
-expect('src/routes/account-deletion/+page.svelte', 'Google Play external deletion path is functional and explains retained data', (source) =>
+expect('src/routes/account-deletion/+page.svelte', 'Google Play deletion page includes a request form and retention wording', (source) =>
   source.includes('method="POST"') &&
   source.includes('My user account') &&
   source.includes('What May Be Retained') &&
@@ -98,7 +101,7 @@ expect('src/routes/billing/+page.svelte', 'billing page shows subscription purch
   source.includes('href="/account-deletion"')
 );
 
-expect('src/lib/server/storeVerification.ts', 'Google Play purchase verification is wired server-side', (source) =>
+expect('src/lib/server/storeVerification.ts', 'Google Play verification source includes expected provider integration', (source) =>
   source.includes('GOOGLE_PLAY_PACKAGE_NAME') &&
   source.includes('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON') &&
   source.includes('androidpublisher.googleapis.com/androidpublisher/v3/applications') &&
@@ -106,7 +109,7 @@ expect('src/lib/server/storeVerification.ts', 'Google Play purchase verification
   source.includes(':acknowledge')
 );
 
-expect('src/routes/api/billing/google-play-notifications/+server.ts', 'Google Play billing notifications are token-gated and processed', (source) =>
+expect('src/routes/api/billing/google-play-notifications/+server.ts', 'Google Play notification source includes token and processing checks', (source) =>
   source.includes('BILLING_WEBHOOK_TOKEN') &&
   source.includes('constantTimeTokenEqual') &&
   source.includes('subscriptionNotification') &&
@@ -137,4 +140,4 @@ if (failed.length) {
   process.exit(1);
 }
 
-console.log('\nGoogle Play readiness check passed.');
+console.log('\nGoogle Play source checks passed. A signed bundle, store configuration and real provider flows still require validation.');

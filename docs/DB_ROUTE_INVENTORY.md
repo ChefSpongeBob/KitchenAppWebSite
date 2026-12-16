@@ -1,8 +1,15 @@
 # Crimini DB And Route Inventory
 
-Updated: 2026-11-28 (schema reference through 0120; verified account lifecycle and ownership)
+Updated: 2026-12-16 (original schema reference through 0120; focused migration 0121 supplement below; broader route reconciliation remains open)
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
+
+## Migration 0121 I-9 Evidence Supplement
+
+- Migration 0121 adds nullable TEXT columns `employee_sensitive_record_audit.i9_evidence_json` and `employee_compliance_documents.i9_upload_audit_id`. It adds no table or foreign-key constraint.
+- `src/lib/server/admin.ts` writes the direct-upload document and corresponding encrypted evidence; `src/lib/server/hrFileWrites.ts` and the activity/inspection helpers also write protected audit evidence. `src/lib/server/i9AuditEvidence.ts` prepares and verifies the protected evidence.
+- `src/routes/api/documents/media/[...key]/+server.ts` reads the document/audit association with matching business and user scope; `src/lib/server/i9Inspection.ts` and `src/lib/server/i9Activity.ts` read the relevant records for the employee activity view and `/admin/users/[id]/i9-records.zip`. The schema-readiness route explicitly checks both columns.
+- These observations do not establish complete route coverage, immutable audit logs, retention compliance or a live migration state. The existing completion checklist tracks that work.
 
 ## Platform Staff Extension
 
@@ -915,6 +922,7 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `notes` TEXT (NOT NULL, DEFAULT '')
   - `created_at` INTEGER (NOT NULL)
   - `updated_at` INTEGER (NOT NULL)
+  - `i9_upload_audit_id` TEXT (migration 0121; application-level link to the associated audit event)
 
 **Code Usage**
   - `/api/internal/schema-readiness` `src/routes/api/internal/schema-readiness/+server.ts` [reference]
@@ -1294,6 +1302,7 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `user_agent_hash` TEXT
   - `metadata_json` TEXT (NOT NULL, DEFAULT '{}')
   - `created_at` INTEGER (NOT NULL)
+  - `i9_evidence_json` TEXT (migration 0121; encrypted I-9 evidence where recorded)
 
 **Code Usage**
   - `/api/internal/schema-readiness` `src/routes/api/internal/schema-readiness/+server.ts` [reference]

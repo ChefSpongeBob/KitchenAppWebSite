@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createTestD1, loadServerModules } from './helpers/test-d1.mjs';
+import { createTestD1, loadServerModules, formRequest } from './helpers/test-d1.mjs';
 import { createTestR2 } from './helpers/test-r2.mjs';
 
 const test = createTestD1(), { db, sqlite } = test, load = loadServerModules();
@@ -30,6 +30,99 @@ try {
   insert('privacy_record_holds', { id: 'account-hold', scope: 'user', user_id: 'operator', reason_code: 'dispute', created_by: 'operator', created_at: now });
   assert.deepEqual([...(await holds.heldWorkspaceBusinesses(db, ['a', 'b']))], ['a']);
   assert.throws(() => holds.workspaceExpiryAllowed('untrusted; DELETE FROM users'), /Invalid hold scope/);
+
+  const admin = load('src/lib/server/admin.ts');
+  const addIdea = (id, business, status, reviewedAt) => {
+    insert('whiteboard_posts', { id, business_id: business, content: 'Synthetic idea', created_at: old, updated_at: old });
+    insert('whiteboard_review', { post_id: id, business_id: business, status, reviewed_at: reviewedAt });
+  };
+  addIdea('held-idea', 'a', 'rejected', old);
+  addIdea('held-manual-release', 'a', 'approved', old);
+  insert('whiteboard_votes', { post_id: 'held-idea', business_id: 'a', user_id: 'operator', created_at: old });
+  for (let index = 0; index < 51; index++) addIdea('ordinary-' + index, 'b', 'rejected', old);
+  addIdea('ordinary-approved', 'b', 'approved', old);
+  addIdea('ordinary-pending', 'b', 'pending', old);
+  addIdea('ordinary-recent', 'b', 'rejected', now);
+  await admin.cleanupExpiredRejectedWhiteboardIdeas(db, 'a');
+  const beforeWhiteboardQueries = test.queryCount;
+  await admin.cleanupExpiredRejectedWhiteboardIdeas(db, 'b');
+  assert.ok(test.queryCount - beforeWhiteboardQueries <= 2, 'Cleanup should use bounded queries, not one per idea');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='held-idea'").get().n, 1, 'A restaurant hold must preserve the idea');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE post_id='held-idea'").get().n, 1, 'A hold must preserve its review');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='held-idea'").get().n, 1, 'A hold must preserve its votes');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE business_id='b' AND status='rejected' AND reviewed_at=?").get(old).n, 1, 'Unheld cleanup remains limited to 50 old ideas');
+  for (const id of ['ordinary-approved', 'ordinary-pending', 'ordinary-recent']) {
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM whiteboard_posts WHERE id=?').get(id).n, 1, id + ' must not expire');
+  }
+
+  const managerLocals = (businessId, database = db) => ({ DB: database, businessId, userId: 'operator', userRole: 'admin', businessRole: 'owner', businessPermissionTemplate: 'owner' });
+  const removeIdea = (id, businessId, database = db) => admin.deleteWhiteboard(formRequest({ id }, '/admin'), managerLocals(businessId, database));
+  assert.equal((await removeIdea('held-idea', 'a')).status, 409, 'Manual removal must respect a restaurant hold');
+  assert.equal((await removeIdea('held-manual-release', 'a')).status, 409);
+  assert.equal((await removeIdea('held-idea', 'b')).status, 404, 'Another restaurant cannot remove the idea');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='held-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE post_id='held-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='held-idea'").get().n, 1);
+  assert.equal((await removeIdea('ordinary-approved', 'b')).success, true, 'Unheld manual removal remains available');
+
+  for (const id of ['whiteboard-race', 'whiteboard-failure', 'whiteboard-status', 'whiteboard-trigger', 'whiteboard-manual-race']) insert('businesses', { id, name: id, slug: id, created_at: now, updated_at: now });
+  addIdea('manual-race-idea', 'whiteboard-manual-race', 'approved', old);
+  insert('whiteboard_votes', { post_id: 'manual-race-idea', business_id: 'whiteboard-manual-race', user_id: 'operator', created_at: old });
+  const manualRaceDb = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!/DELETE FROM whiteboard_posts/i.test(sql)) return statement;
+    return { bind(...values) { const bound = statement.bind(...values); return { async run() {
+      hold('whiteboard-manual-race-hold', 'whiteboard-manual-race');
+      return bound.run();
+    } }; } };
+  }, batch: statements => db.batch(statements) };
+  assert.equal((await removeIdea('manual-race-idea', 'whiteboard-manual-race', manualRaceDb)).status, 409);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='manual-race-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='manual-race-idea'").get().n, 1);
+  addIdea('race-idea', 'whiteboard-race', 'rejected', old);
+  const whiteboardRaceDb = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!/DELETE FROM whiteboard_posts/i.test(sql)) return statement;
+    return { bind(...values) { const bound = statement.bind(...values); return { async run() {
+      hold('whiteboard-race-hold', 'whiteboard-race');
+      return bound.run();
+    } }; } };
+  }, batch: statements => db.batch(statements) };
+  await admin.cleanupExpiredRejectedWhiteboardIdeas(whiteboardRaceDb, 'whiteboard-race');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='race-idea'").get().n, 1, 'A hold applied before deletion must win');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE post_id='race-idea'").get().n, 1);
+
+  addIdea('failure-idea', 'whiteboard-failure', 'rejected', old);
+  const whiteboardFailureDb = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!/DELETE FROM whiteboard_posts/i.test(sql)) return statement;
+    return { bind(...values) { statement.bind(...values); return { async run() { throw new Error('synthetic cleanup failure'); } }; } };
+  }, batch: statements => db.batch(statements) };
+  await assert.rejects(admin.cleanupExpiredRejectedWhiteboardIdeas(whiteboardFailureDb, 'whiteboard-failure'), /synthetic cleanup failure/);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='failure-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE post_id='failure-idea'").get().n, 1, 'A failed cleanup must not partially remove a review');
+  addIdea('status-idea', 'whiteboard-status', 'rejected', old);
+  const statusRaceDb = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!/DELETE FROM whiteboard_posts/i.test(sql)) return statement;
+    return { bind(...values) { const bound = statement.bind(...values); return { async run() {
+      sqlite.exec("UPDATE whiteboard_review SET status='approved' WHERE post_id='status-idea'");
+      return bound.run();
+    } }; } };
+  }, batch: statements => db.batch(statements) };
+  await admin.cleanupExpiredRejectedWhiteboardIdeas(statusRaceDb, 'whiteboard-status');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='status-idea'").get().n, 1, 'A newly approved idea must not expire');
+  assert.equal(sqlite.prepare("SELECT status FROM whiteboard_review WHERE post_id='status-idea'").get().status, 'approved');
+
+  addIdea('trigger-idea', 'whiteboard-trigger', 'rejected', old);
+  insert('whiteboard_votes', { post_id: 'trigger-idea', business_id: 'whiteboard-trigger', user_id: 'operator', created_at: old });
+  sqlite.exec("CREATE TRIGGER whiteboard_test_failure BEFORE DELETE ON whiteboard_posts WHEN OLD.id='trigger-idea' BEGIN SELECT RAISE(ABORT,'synthetic statement failure'); END");
+  await assert.rejects(admin.cleanupExpiredRejectedWhiteboardIdeas(db, 'whiteboard-trigger'), /synthetic statement failure/);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='trigger-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_review WHERE post_id='trigger-idea'").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='trigger-idea'").get().n, 1);
+  sqlite.exec('DROP TRIGGER whiteboard_test_failure');
+  console.log('PASS automatic and manual whiteboard deletion respect holds, preserve scope and votes, enforce limits and fail safely');
   await load('src/lib/server/checklistHistory.ts').cleanupChecklistHistory(db, now);
   await load('src/lib/server/platformDiagnostics.ts').cleanupPlatformDiagnostics(db, now);
   for (const business of ['a', 'b']) {
@@ -91,6 +184,10 @@ try {
   assert.ok(archive.readTemperatureArchive(saved[1].body).some(row => row.ts === old));
 
   sqlite.exec("UPDATE privacy_record_holds SET released_at=1 WHERE id='hold-a'");
+  assert.equal((await removeIdea('held-manual-release', 'a')).success, true, 'Manual removal resumes after hold release');
+  await loadServerModules()('src/lib/server/admin.ts').cleanupExpiredRejectedWhiteboardIdeas(db, 'a');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_posts WHERE id='held-idea'").get().n, 0, 'Cleanup resumes after a hold is released');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='held-idea'").get().n, 0);
   await load('src/lib/server/checklistHistory.ts').cleanupChecklistHistory(db, now);
   await load('src/lib/server/platformDiagnostics.ts').cleanupPlatformDiagnostics(db, now);
   await load('src/lib/server/announcements.ts').saveHomepageAnnouncement(db, 'a', 'operator', 'Updated');
