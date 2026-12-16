@@ -13,7 +13,7 @@ import { getBusinessDate, getBusinessWeekStart, isCalendarDate } from '#lib/time
 import { ensureBusinessSchema } from '#lib/server/business.ts';
 import { hasBusinessCapability, normalizeBusinessRole } from '#lib/server/permissions.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
-import { businessAuthoritySnapshotGuard, liveHrSessionSql, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
+import { businessAuthoritySnapshotGuard, commitHrFileWrite, hrFileWriteGuard, liveHrSessionSql, readHrFileAuthority } from '#lib/server/hrFileWrites.ts';
 import { canRoleAccessFeature, defaultAppFeatureModes, isValidAppFeatureMode } from '#lib/features/appFeatures.ts';
 
 type DB = App.RuntimeEnv['DB'];
@@ -274,9 +274,12 @@ export async function scheduleWriteContext(db: DB, locals: App.Locals, businessI
   const allowedDepartments = normalizeBusinessRole(authority.role) === 'owner' || assignedSet.size === 0
     ? allDepartments : allDepartments.filter(value => assignedSet.has(value));
   const allowedSet = new Set(allowedDepartments);
+  const hasAllAccess = allDepartments.every(value => allowedSet.has(value));
+  const role = normalizeBusinessRole(authority.role);
+  const canManageRoleMode = role === 'owner' || (role === 'manager' &&
+    (assignedSet.size === 0 || (allDepartments.length > 0 && hasAllAccess)));
   return { authority, sessionId: locals.sessionId, scopeProof: snapshot.proof,
-    scope: { allDepartments, allowedDepartments, allowedSet,
-      hasAllAccess: allDepartments.every(value => allowedSet.has(value)) } };
+    scope: { allDepartments, allowedDepartments, allowedSet, hasAllAccess, canManageRoleMode } };
 }
 
 type ScheduleWriteContext = NonNullable<Awaited<ReturnType<typeof scheduleWriteContext>>>;
@@ -6296,6 +6299,28 @@ export async function applyScheduleTemplateToWeek(request: Request, locals: App.
   return { success: true, message: mode === 'replace' ? 'Template replaced this week.' : 'Template merged into this week.' };
 }
 
+// Capture the target's membership, selections and referenced definitions together so
+// a stale editor cannot overwrite another manager's changes at commit time.
+const scheduleRoleTargetSnapshotSql = `SELECT json_object(
+  'role', bu.role,
+  'departments', json((SELECT json_group_array(department) FROM
+    (SELECT department FROM user_schedule_departments
+     WHERE business_id = bu.business_id AND user_id = bu.user_id ORDER BY department))),
+  'settings', json((SELECT json_array(restrict_to_selected, updated_at, updated_by)
+    FROM user_schedule_role_settings WHERE business_id = bu.business_id AND user_id = bu.user_id)),
+  'roles', json((SELECT json_group_array(json_array(role_id, selected_at, department, role_name, active, definition_updated)) FROM
+    (SELECT r.role_definition_id AS role_id, r.updated_at AS selected_at, d.department, d.role_name,
+       d.is_active AS active, d.updated_at AS definition_updated
+     FROM user_schedule_roles r LEFT JOIN schedule_role_definitions d
+       ON d.id = r.role_definition_id AND d.business_id = r.business_id
+     WHERE r.business_id = bu.business_id AND r.user_id = bu.user_id ORDER BY r.role_definition_id))),
+  'definitions', json((SELECT json_group_array(json_array(id, department, role_name, is_active, updated_at)) FROM
+    (SELECT id, department, role_name, is_active, updated_at FROM schedule_role_definitions
+     WHERE business_id = bu.business_id AND id IN (SELECT value FROM json_each(?)) ORDER BY id)))
+) AS proof FROM business_users bu JOIN users u ON u.id = bu.user_id
+WHERE bu.business_id = ? AND bu.user_id = ? AND COALESCE(bu.is_active, 1) = 1
+  AND COALESCE(u.is_active, 1) = 1 AND u.deleted_at IS NULL`;
+
 export async function saveUserScheduleRoleAccess(request: Request, locals: App.Locals) {
   requireFeatureAccess(locals, 'scheduling');
   const db = locals.DB;
@@ -6313,134 +6338,86 @@ export async function saveUserScheduleRoleAccess(request: Request, locals: App.L
   );
   if (!userId) return fail(400, { error: 'Select an employee.' });
 
-  const target = await db
-    .prepare(
-      `
-      SELECT bu.role
-      FROM business_users bu
-      JOIN users u ON u.id = bu.user_id
-      WHERE bu.business_id = ? AND bu.user_id = ?
-        AND COALESCE(bu.is_active, 1) = 1
-        AND COALESCE(u.is_active, 1) = 1
-      LIMIT 1
-      `
-    )
-    .bind(businessId, userId)
-    .first<{ role: string }>();
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  const selectedJson = JSON.stringify(selectedRoleIds);
+  const snapshotValues = [selectedJson, businessId, userId];
+  const target = await db.prepare(scheduleRoleTargetSnapshotSql).bind(...snapshotValues).first<{ proof: string }>();
   if (!target) return fail(404, { error: 'That employee is not active in this business.' });
-
-  const actorRole = normalizeBusinessRole(locals.businessRole);
-  const targetRole = normalizeBusinessRole(target.role);
+  const state = JSON.parse(target.proof) as {
+    role: string; departments: string[]; settings: [number, number, string | null] | null;
+    definitions: [string, string, string, number, number][];
+  };
+  const actorRole = normalizeBusinessRole(context.authority.role);
+  const targetRole = normalizeBusinessRole(state.role);
   if (targetRole === 'owner' && actorRole !== 'owner') {
     return fail(403, { error: 'Only the owner can change owner schedule roles.' });
   }
-  if (
-    targetRole === 'manager' &&
-    actorRole !== 'owner' &&
-    !hasBusinessCapability(
-      locals.businessRole,
-      locals.businessPermissionTemplate,
-      'manage_managers',
-      locals.businessCapabilities
-    )
-  ) {
+  if (targetRole === 'manager' && actorRole !== 'owner' && !context.authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to change manager schedule roles.' });
   }
-
-  const [managerDepartments, assignableUsers] = await Promise.all([
-    loadScheduleManagerDepartments(db, locals, businessId),
-    loadScheduleAssignableUsersById(db, [userId], businessId)
-  ]);
-  const targetUser = assignableUsers.get(userId);
-  if (!targetUser) return fail(404, { error: 'That employee is not available for scheduling.' });
-
-  let selectedDefinitions: ScheduleRoleDefinition[] = [];
-  if (selectedRoleIds.length > 0) {
-    const rows = await db
-      .prepare(
-        `
-        SELECT id, department, role_name, sort_order
-        FROM schedule_role_definitions
-        WHERE business_id = ? AND is_active = 1 AND id IN (SELECT value FROM json_each(?))
-        `
-      )
-      .bind(businessId, JSON.stringify(selectedRoleIds))
-      .all<{ id: string; department: string; role_name: string; sort_order: number }>();
-    selectedDefinitions = (rows.results ?? []).map((row) => ({
-      id: row.id,
-      department: row.department,
-      roleName: row.role_name,
-      sortOrder: row.sort_order
-    }));
-    if (selectedDefinitions.length !== selectedRoleIds.length) {
-      return fail(400, { error: 'One or more selected schedule roles are no longer available.' });
+  const targetDepartments = state.departments.length > 0 || (targetRole !== 'owner' && targetRole !== 'manager')
+    ? state.departments : context.scope.allDepartments;
+  if (!context.scope.canManageRoleMode) {
+    if (!targetDepartments.some((department) => context.scope.allowedSet.has(department))) {
+      return fail(403, { error: 'This employee has no departments within your schedule access.' });
     }
-    const invalidRole = selectedDefinitions.find(
-      (role) =>
-        !managerDepartments.includes(role.department) ||
-        !targetUser.approvedDepartments.includes(role.department)
-    );
-    if (invalidRole) {
-      return fail(403, { error: `${invalidRole.roleName} is outside the employee or manager department scope.` });
+    if (Number(state.settings?.[0] ?? 0) !== 1 || !restrictToSelected) {
+      return fail(403, { error: 'A full-access manager must change role availability.' });
     }
+  }
+  if (state.definitions.length !== selectedRoleIds.length || state.definitions.some((definition) => definition[3] !== 1)) {
+    return fail(400, { error: 'One or more selected schedule roles are no longer available.' });
+  }
+  const invalidRole = state.definitions.find(([, department]) =>
+    !context.scope.allowedSet.has(department) || !targetDepartments.includes(department));
+  if (invalidRole) {
+    return fail(403, { error: `${invalidRole[2]} is outside the employee or manager department scope.` });
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const statements: Array<ReturnType<DB['prepare']>> = [
-    db
-      .prepare(`DELETE FROM user_schedule_roles WHERE business_id = ? AND user_id = ?`)
-      .bind(businessId, userId),
-    db
-      .prepare(
-        `
-        INSERT INTO user_schedule_role_settings (
-          business_id, user_id, restrict_to_selected, updated_at, updated_by
-        ) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(business_id, user_id) DO UPDATE SET
-          restrict_to_selected = excluded.restrict_to_selected,
-          updated_at = excluded.updated_at,
-          updated_by = excluded.updated_by
-        `
-      )
-      .bind(businessId, userId, restrictToSelected ? 1 : 0, now, locals.userId ?? null)
-  ];
-  if (restrictToSelected) {
-    for (const role of selectedDefinitions) {
-      statements.push(
-        db
-          .prepare(
-            `
-            INSERT INTO user_schedule_roles (
-              business_id, user_id, role_definition_id, updated_at
-            ) VALUES (?, ?, ?, ?)
-            `
-          )
-          .bind(businessId, userId, role.id, now)
-      );
+  const scope = scheduleWriteGuard(context);
+  const result = await commitHrFileWrite(db, request, context.authority, {
+    sessionId: context.sessionId, action: 'employee_schedule_roles_updated', targetUserId: userId,
+    metadata: { restrictToSelected, departments: context.scope.allowedDepartments, selectedRoleIds },
+    condition: `(${scope.sql}) AND (${scheduleRoleTargetSnapshotSql}) IS ?`,
+    values: [...scope.values, ...snapshotValues, target.proof],
+    writes: (auditId) => {
+      const statements = [db.prepare(`DELETE FROM user_schedule_roles WHERE business_id = ? AND user_id = ?
+        AND (? = 1 OR role_definition_id IN (SELECT id FROM schedule_role_definitions
+          WHERE business_id = ? AND department IN (SELECT value FROM json_each(?))))
+        AND ${hrFileWriteGuard}`).bind(businessId, userId, context.scope.canManageRoleMode ? 1 : 0,
+          businessId, JSON.stringify(context.scope.allowedDepartments), auditId)];
+      if (context.scope.canManageRoleMode) {
+        statements.push(db.prepare(`INSERT INTO user_schedule_role_settings
+          (business_id, user_id, restrict_to_selected, updated_at, updated_by)
+          SELECT ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}
+          ON CONFLICT(business_id, user_id) DO UPDATE SET restrict_to_selected = excluded.restrict_to_selected,
+            updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
+          .bind(businessId, userId, restrictToSelected ? 1 : 0, now, context.authority.actor, auditId));
+      }
+      if (restrictToSelected && selectedRoleIds.length > 0) {
+        statements.push(db.prepare(`INSERT INTO user_schedule_roles (business_id, user_id, role_definition_id, updated_at)
+          SELECT ?, ?, d.id, ? FROM schedule_role_definitions d
+          WHERE d.business_id = ? AND d.is_active = 1 AND d.id IN (SELECT value FROM json_each(?))
+            AND ${hrFileWriteGuard}`).bind(businessId, userId, now, businessId, selectedJson, auditId));
+      }
+      return statements;
     }
-  }
-  await db.batch(statements);
+  });
+  if (result === 'changed') return fail(409, { error: 'Schedule access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Schedule access could not be saved. Please try again.' });
 
-  await recordOperationalEventBestEffort(
-    db,
-    {
-      businessId,
-      eventType: 'schedule.role_access.updated',
-      category: 'schedule',
-      targetUserId: userId,
-      subjectType: 'user',
-      subjectId: userId,
-      title: 'Schedule role access updated',
-      body: restrictToSelected
-        ? `${selectedDefinitions.length} schedule role${selectedDefinitions.length === 1 ? '' : 's'} selected.`
-        : 'All roles in assigned departments allowed.'
-    },
-    request
-  );
-
+  await recordOperationalEventBestEffort(db, {
+    businessId, actorUserId: context.authority.actor, eventType: 'schedule.role_access.updated',
+    category: 'schedule', targetUserId: userId, subjectType: 'user', subjectId: userId,
+    title: 'Schedule role access updated',
+    body: restrictToSelected
+      ? `${selectedRoleIds.length} schedule role${selectedRoleIds.length === 1 ? '' : 's'} selected.`
+      : 'All roles in assigned departments allowed.'
+  }, request);
   return { success: true, message: 'Schedule role access updated.' };
 }
-
 export async function createScheduleRoleDefinition(request: Request, locals: App.Locals) {
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });

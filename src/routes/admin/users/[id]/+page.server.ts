@@ -31,7 +31,8 @@ import {
 	loadScheduleDepartments,
 	loadScheduleRoleAccessByUser,
 	loadScheduleRoleDefinitions,
-	saveUserScheduleRoleAccess
+	saveUserScheduleRoleAccess,
+	scheduleWriteContext
 } from '#lib/server/schedules.ts';
 import { canAccessEmployeeSensitiveData } from '#lib/server/sensitive.ts';
 import { readI9ActivityPage } from '#lib/server/i9Activity.ts';
@@ -86,7 +87,7 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		locals.businessCapabilities
 	);
 	const schedulingEnabled = featureAccessForLocals(locals).scheduling;
-	const canManageScheduleAssignments = schedulingEnabled && hasBusinessCapability(
+	const mayManageScheduleAssignments = schedulingEnabled && hasBusinessCapability(
 		locals.businessRole,
 		locals.businessPermissionTemplate,
 		'manage_schedule',
@@ -132,6 +133,18 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 	if (activeSection === 'access' && !canManagePermissions) activeSection = 'profile';
 
 	const targetRole = normalizeBusinessRole(employee.role);
+	const scheduleContext = mayManageScheduleAssignments
+		? await scheduleWriteContext(db, locals, businessId) : null;
+	const canManageScheduleAssignments = Boolean(scheduleContext &&
+		(targetRole !== 'owner' || actorIsOwner) &&
+		(targetRole !== 'manager' || canManageManagers));
+	const manageableScheduleDepartments = canManageScheduleAssignments
+		? scheduleContext?.scope.allowedDepartments ?? [] : [];
+	const targetScheduleDepartments = employee.approved_departments.length > 0 ||
+		(targetRole !== 'owner' && targetRole !== 'manager')
+		? employee.approved_departments : scheduleContext?.scope.allDepartments ?? [];
+	const scheduleRoleDepartments = manageableScheduleDepartments.filter((department) =>
+		targetScheduleDepartments.includes(department));
 	const canManageTargetHr = targetRole === 'owner'
 		? actorIsOwner && employee.id === locals.userId
 		: targetRole !== 'manager' || actorIsOwner || canManageManagers;
@@ -273,6 +286,9 @@ export const load: PageServerLoad = async ({ locals, params, url, request }) => 
 		canReviewOnboarding,
 		canManageOnboarding,
 		canManageScheduleAssignments,
+		canManageAllScheduleDepartments: Boolean(scheduleContext?.scope.canManageRoleMode),
+		manageableScheduleDepartments,
+		scheduleRoleDepartments,
 		canEditHrRecords,
 		canManageHrPos,
 		canManagePermissions,

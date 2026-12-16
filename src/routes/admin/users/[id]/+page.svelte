@@ -188,6 +188,9 @@
 		canReviewOnboarding: boolean;
 		canManageOnboarding: boolean;
 		canManageScheduleAssignments: boolean;
+		canManageAllScheduleDepartments: boolean;
+		manageableScheduleDepartments: ScheduleDepartment[];
+		scheduleRoleDepartments: ScheduleDepartment[];
 		canEditHrRecords: boolean;
 		canManageHrPos: boolean;
 		canManagePermissions: boolean;
@@ -528,7 +531,7 @@
 				<details class="editor-drawer">
 					<summary>Manage schedule access</summary>
 				<div class="department-list">
-					{#each data.departments as department}
+					{#each data.manageableScheduleDepartments as department}
 						{@const approved = isDepartmentApproved(department)}
 						<form method="POST" action="?/toggle_schedule_department" use:enhance={withFeedback}>
 							<input type="hidden" name="user_id" value={data.employee.id} />
@@ -550,52 +553,38 @@
 					{/each}
 				</div>
 
-				<form
-					method="POST"
-					action="?/save_schedule_roles"
-					use:enhance={withFeedback}
-					class="role-access-form"
-				>
-					<input type="hidden" name="user_id" value={data.employee.id} />
-					<label class="role-mode"
-						><span>Role availability</span><select
-							name="restrict_to_selected"
-							disabled={!data.canManageScheduleAssignments}
-						>
-							<option value="0" selected={!data.scheduleRoleAccess.restrictToSelected}
-								>All roles in assigned departments</option
-							>
-							<option value="1" selected={data.scheduleRoleAccess.restrictToSelected}
-								>Only selected roles</option
-							>
-						</select></label
-					>
-					<div class="role-groups">
-						{#each data.departments.filter( (department) => isDepartmentApproved(department) ) as department}
-							{@const departmentRoles = data.roleDefinitions.filter(
-								(role) => role.department === department
-							)}
-							{#if departmentRoles.length > 0}
-								<fieldset>
-									<legend>{department}</legend>
-									{#each departmentRoles as role}
-										<label class="check-row"
-											><input
-												type="checkbox"
-												name="role_ids"
-												value={role.id}
-												checked={data.scheduleRoleAccess.roleDefinitionIds.includes(role.id)}
-												disabled={!data.canManageScheduleAssignments}
-											/><span>{role.roleName}</span></label
-										>
-									{/each}
-								</fieldset>
-							{/if}
-						{/each}
-					</div>
-					{#if data.canManageScheduleAssignments}<button type="submit">Save Schedule Roles</button
-						>{/if}
-				</form>
+				{#if !data.canManageAllScheduleDepartments && !data.scheduleRoleAccess.restrictToSelected}
+					<p class="section-note">A full-access manager can change role availability.</p>
+				{:else if !data.canManageAllScheduleDepartments && data.scheduleRoleDepartments.length === 0}
+					<p class="section-note">No assigned departments within your schedule access.</p>
+				{:else}
+					<form method="POST" action="?/save_schedule_roles" use:enhance={withFeedback} class="role-access-form">
+						<input type="hidden" name="user_id" value={data.employee.id} />
+						{#if data.canManageAllScheduleDepartments}
+							<label class="role-mode"><span>Role availability</span><select name="restrict_to_selected">
+								<option value="0" selected={!data.scheduleRoleAccess.restrictToSelected}>All roles in assigned departments</option>
+								<option value="1" selected={data.scheduleRoleAccess.restrictToSelected}>Only selected roles</option>
+							</select></label>
+						{:else}
+							<input type="hidden" name="restrict_to_selected" value="1" />
+							<span>Selected roles</span>
+						{/if}
+						<div class="role-groups">
+							{#each data.scheduleRoleDepartments as department}
+								{@const departmentRoles = data.roleDefinitions.filter((role) => role.department === department)}
+								{#if departmentRoles.length > 0}
+									<fieldset><legend>{department}</legend>
+										{#each departmentRoles as role}
+											<label class="check-row"><input type="checkbox" name="role_ids" value={role.id}
+												checked={data.scheduleRoleAccess.roleDefinitionIds.includes(role.id)} /><span>{role.roleName}</span></label>
+										{/each}
+									</fieldset>
+								{/if}
+							{/each}
+						</div>
+						<button type="submit">Save Schedule Roles</button>
+					</form>
+				{/if}
 				</details>
 				{/if}
 			</section>
