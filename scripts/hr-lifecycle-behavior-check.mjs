@@ -703,4 +703,104 @@ await check('denied HR readers receive no correction notes or private source met
   const state=await t.admin.loadEmployeeOnboarding(t.db,'employee','a',{env:t.env,actorUserId:'foreign',actorBusinessRole:'owner'});
   assert.ok(!JSON.stringify(state).includes('PRIVATE'));assert.equal(state.items[0].source_file_url,'');assert.equal(state.items[0].source_file_name,'');
 });
+function scheduleAccessFixture(t) {
+  for (const business of ['a', 'b']) for (const department of ['Kitchen', 'Service']) {
+    t.insert('schedule_departments',{id:business+'-'+department,business_id:business,name:department,created_at:now,updated_at:now});
+    t.insert('schedule_role_definitions',{id:business+'-'+department,business_id:business,department,role_name:'Team',created_at:now,updated_at:now});
+  }
+  t.insert('business_users',{business_id:'b',user_id:'employee',role:'staff',permission_template:'staff',created_at:now,updated_at:now});
+  t.insert('user_schedule_departments',{business_id:'b',user_id:'employee',department:'Kitchen',updated_at:now});
+  t.insert('user_schedule_roles',{business_id:'b',user_id:'employee',role_definition_id:'b-Kitchen',updated_at:now});
+}
+const scheduleDepartmentRequest = (user = 'employee', department = 'Kitchen') => formRequest({user_id:user,department});
+const scheduleManager = t => ({...t.owner,userId:'manager',sessionId:'manager-session',businessRole:'manager',businessPermissionTemplate:'general_manager'});
+function scheduleRace(t, mutation) {
+  const prepare=t.db.prepare, batch=t.db.batch; let interrupted=false;
+  const apply=()=>{if(!interrupted){interrupted=true;t.sqlite.exec(mutation);}};
+  t.db.prepare=sql=>{const statement=prepare(sql);if(/(?:INSERT INTO|DELETE FROM) user_schedule_departments/.test(sql)){
+    const run=statement.run;statement.run=async()=>{apply();return run();};
+  }return statement;};
+  t.db.batch=async statements=>{apply();return batch(statements);};
+  return ()=>interrupted;
+}
+await check('schedule department assignment and removal retain other restaurant and department data',async t=>{
+  scheduleAccessFixture(t);
+  t.insert('user_schedule_departments',{business_id:'a',user_id:'employee',department:'Service',updated_at:now});
+  t.insert('user_schedule_roles',{business_id:'a',user_id:'employee',role_definition_id:'a-Service',updated_at:now});
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).success,true);
+  t.insert('user_schedule_roles',{business_id:'a',user_id:'employee',role_definition_id:'a-Kitchen',updated_at:now});
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).success,true);
+  assert.deepEqual(t.sqlite.prepare("SELECT business_id,department FROM user_schedule_departments WHERE user_id='employee' ORDER BY business_id,department").all().map(row=>({...row})),
+    [{business_id:'a',department:'Service'},{business_id:'b',department:'Kitchen'}]);
+  assert.deepEqual(t.sqlite.prepare("SELECT business_id,role_definition_id FROM user_schedule_roles WHERE user_id='employee' ORDER BY business_id,role_definition_id").all().map(row=>({...row})),
+    [{business_id:'a',role_definition_id:'a-Service'},{business_id:'b',role_definition_id:'b-Kitchen'}]);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE business_id='a' AND target_user_id='employee' AND action='employee_schedule_department_updated'").get().n,2);
+});
+await check('department-limited managers retain access only to their own departments',async t=>{
+  scheduleAccessFixture(t);
+  t.insert('user_schedule_departments',{business_id:'a',user_id:'manager',department:'Kitchen',updated_at:now});
+  const manager=scheduleManager(t);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest('employee','Service'),manager)).status,403);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest('foreign','Kitchen'),manager)).status,404);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),manager)).success,true);
+});
+await check('manager and owner hierarchy remains enforced for department access',async t=>{
+  scheduleAccessFixture(t);
+  t.insert('employee_role_permissions',{business_id:'a',user_id:'manager',permission_key:'manage_managers',is_enabled:0,updated_at:now});
+  const manager=scheduleManager(t);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest('owner'),manager)).status,403);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest('manager'),manager)).status,403);
+});
+for(const [label,mutation] of [
+  ['session revocation',"UPDATE sessions SET revoked_at=1 WHERE id='manager-session'"],
+  ['permission revocation',"INSERT INTO employee_role_permissions(business_id,user_id,permission_key,is_enabled,updated_at) VALUES('a','manager','manage_schedule',0,1)"],
+  ['feature disabled',"INSERT INTO app_feature_flags_business(business_id,feature_key,mode,updated_at) VALUES('a','scheduling','off',1)"],
+  ['target role change',"UPDATE business_users SET role='owner' WHERE business_id='a' AND user_id='employee'"],
+  ['target removal',"UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='employee'"],
+  ['department deactivation',"UPDATE schedule_departments SET is_active=0 WHERE id='a-Kitchen'"],
+  ['manager scope change',"DELETE FROM user_schedule_departments WHERE business_id='a' AND user_id='manager';INSERT INTO user_schedule_departments(business_id,user_id,department,updated_at) VALUES('a','manager','Service',1)"]
+]) await check('department assignment rejects concurrent '+label,async t=>{
+  scheduleAccessFixture(t);
+  t.insert('user_schedule_departments',{business_id:'a',user_id:'manager',department:'Kitchen',updated_at:now});
+  const interrupted=scheduleRace(t,mutation);
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),scheduleManager(t))).status,409);
+  assert.equal(interrupted(),true);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_departments WHERE business_id='a' AND user_id='employee'").get().n,0);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_schedule_department_updated'").get().n,0);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_departments WHERE business_id='b' AND user_id='employee'").get().n,1);
+});
+await check('department assignment rejects a competing assignment',async t=>{
+  scheduleAccessFixture(t);
+  const interrupted=scheduleRace(t,"INSERT INTO user_schedule_departments(business_id,user_id,department,updated_at) VALUES('a','employee','Kitchen',1)");
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).status,409);
+  assert.equal(interrupted(),true);
+  assert.equal(t.sqlite.prepare("SELECT updated_at FROM user_schedule_departments WHERE business_id='a' AND user_id='employee' AND department='Kitchen'").get().updated_at,1);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_schedule_department_updated'").get().n,0);
+});
+await check('department removal rejects a concurrent change to affected schedule roles',async t=>{
+  scheduleAccessFixture(t);
+  t.insert('user_schedule_departments',{business_id:'a',user_id:'employee',department:'Kitchen',updated_at:now});
+  t.insert('user_schedule_roles',{business_id:'a',user_id:'employee',role_definition_id:'a-Kitchen',updated_at:now});
+  const interrupted=scheduleRace(t,"UPDATE user_schedule_roles SET updated_at=updated_at+1 WHERE business_id='a' AND user_id='employee' AND role_definition_id='a-Kitchen'");
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).status,409);
+  assert.equal(interrupted(),true);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_departments WHERE business_id='a' AND user_id='employee'").get().n,1);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_roles WHERE business_id='a' AND user_id='employee'").get().n,1);
+});
+await check('department changes roll back when their audit receipt fails',async t=>{
+  scheduleAccessFixture(t);
+  t.sqlite.exec("CREATE TRIGGER fixture_schedule_audit_failure BEFORE INSERT ON account_audit_logs WHEN NEW.action='employee_schedule_department_updated' BEGIN SELECT RAISE(ABORT,'isolated audit failure');END");
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).status,503);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_departments WHERE business_id='a' AND user_id='employee'").get().n,0);
+});
+await check('department removal and its audit roll back when role cleanup fails',async t=>{
+  scheduleAccessFixture(t);
+  t.insert('user_schedule_departments',{business_id:'a',user_id:'employee',department:'Kitchen',updated_at:now});
+  t.insert('user_schedule_roles',{business_id:'a',user_id:'employee',role_definition_id:'a-Kitchen',updated_at:now});
+  t.sqlite.exec("CREATE TRIGGER fixture_schedule_role_failure BEFORE DELETE ON user_schedule_roles WHEN OLD.business_id='a' BEGIN SELECT RAISE(ABORT,'isolated role failure');END");
+  assert.equal((await t.admin.toggleScheduleDepartmentApproval(scheduleDepartmentRequest(),t.owner)).status,503);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_departments WHERE business_id='a' AND user_id='employee'").get().n,1);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_roles WHERE business_id='a' AND user_id='employee'").get().n,1);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_schedule_department_updated'").get().n,0);
+});
 if(failures.length){console.error(failures.length+' lifecycle checks failed');process.exitCode=1;}

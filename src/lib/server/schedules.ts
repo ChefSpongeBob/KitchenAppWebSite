@@ -259,7 +259,7 @@ const scheduleScopeSnapshotSql = `SELECT json_array(
   (SELECT mode FROM app_feature_flags_business WHERE business_id = ? AND feature_key = 'scheduling')
 ) AS proof`;
 
-async function scheduleWriteContext(db: DB, locals: App.Locals, businessId: string) {
+export async function scheduleWriteContext(db: DB, locals: App.Locals, businessId: string) {
   if (!locals.sessionId) return null;
   const authority = await readHrFileAuthority(db, businessId, locals.userId, 'schedule');
   if (!authority) return null;
@@ -280,7 +280,7 @@ async function scheduleWriteContext(db: DB, locals: App.Locals, businessId: stri
 }
 
 type ScheduleWriteContext = NonNullable<Awaited<ReturnType<typeof scheduleWriteContext>>>;
-function scheduleWriteGuard(context: ScheduleWriteContext) {
+export function scheduleWriteGuard(context: ScheduleWriteContext) {
   const authority = businessAuthoritySnapshotGuard(context.authority);
   return { sql: `${authority.sql} AND ${liveHrSessionSql} AND (${scheduleScopeSnapshotSql}) IS ?`,
     values: [...authority.values, context.sessionId, context.authority.actor, context.authority.businessId,

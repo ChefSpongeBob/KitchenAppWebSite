@@ -20,7 +20,9 @@ import {
   ensureScheduleSchema,
   loadScheduleDepartmentApprovalsByUser,
   loadScheduleDepartments,
-  loadScheduleManagerDepartments
+  loadScheduleManagerDepartments,
+  scheduleWriteContext,
+  scheduleWriteGuard
 } from '#lib/server/schedules.ts';
 import {
   isValidScheduleDepartment,
@@ -5765,23 +5767,28 @@ export async function deleteUser(request: Request, locals: App.Locals) {
   throw redirect(303, '/admin/users');
 }
 
+// The employee, assignment and roles being removed must still match the state that was reviewed.
+const scheduleDepartmentTargetSql = `SELECT bu.role,
+  EXISTS (SELECT 1 FROM user_schedule_departments d WHERE d.business_id = bu.business_id
+    AND d.user_id = bu.user_id AND d.department = ?) AS assigned,
+  json_array(bu.role, COALESCE(bu.is_active, 1), COALESCE(u.is_active, 1), u.deleted_at,
+    (SELECT json_array(d.updated_at) FROM user_schedule_departments d WHERE d.business_id = bu.business_id
+      AND d.user_id = bu.user_id AND d.department = ?),
+    (SELECT json_group_array(json_array(role_definition_id, updated_at, department, is_active)) FROM (
+      SELECT r.role_definition_id, r.updated_at, def.department, def.is_active
+      FROM user_schedule_roles r JOIN schedule_role_definitions def
+        ON def.id = r.role_definition_id AND def.business_id = r.business_id
+      WHERE r.business_id = bu.business_id AND r.user_id = bu.user_id AND def.department = ?
+      ORDER BY r.role_definition_id))) AS proof
+  FROM business_users bu JOIN users u ON u.id = bu.user_id
+  WHERE bu.business_id = ? AND bu.user_id = ?`;
+
 export async function toggleScheduleDepartmentApproval(request: Request, locals: App.Locals) {
   requireFeatureAccess(locals, 'scheduling');
   requireAdmin(locals.userRole);
-  if (
-    !hasBusinessCapability(
-      locals.businessRole,
-      locals.businessPermissionTemplate,
-      'manage_schedule',
-      locals.businessCapabilities
-    )
-  ) {
-    return fail(403, { error: 'Schedule access required.' });
-  }
   const db = locals.DB;
   if (!db) return fail(503, { error: 'Database not configured.' });
   const businessId = requireBusinessId(locals);
-
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
 
@@ -5789,82 +5796,47 @@ export async function toggleScheduleDepartmentApproval(request: Request, locals:
   const userId = String(formData.get('user_id') ?? '').trim();
   const department = String(formData.get('department') ?? '').trim();
   if (!userId) return fail(400, { error: 'Missing user id.' });
-  const departments = await loadScheduleDepartments(db, businessId);
-  if (!isValidScheduleDepartment(department, departments)) {
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  if (!isValidScheduleDepartment(department, context.scope.allDepartments)) {
     return fail(400, { error: 'Invalid schedule department.' });
   }
-  const allowedDepartments = await loadScheduleManagerDepartments(db, locals, businessId);
-  if (!allowedDepartments.includes(department)) {
+  if (!context.scope.allowedSet.has(department)) {
     return fail(403, { error: 'That schedule department is outside your access.' });
   }
-  if (!(await userBelongsToBusiness(db, userId, businessId))) {
-    return fail(404, { error: 'That user could not be found in this business.' });
-  }
 
-  const target = await db
-    .prepare(`SELECT role FROM business_users WHERE business_id = ? AND user_id = ? LIMIT 1`)
-    .bind(businessId, userId)
-    .first<{ role: string }>();
-  const actorIsOwner = isOwnerRole(locals.businessRole);
-  if (isOwnerRole(target?.role) && !actorIsOwner) {
+  const targetValues = [department, department, department, businessId, userId];
+  const target = await db.prepare(scheduleDepartmentTargetSql).bind(...targetValues)
+    .first<{ role: string; assigned: number; proof: string }>();
+  if (!target) return fail(404, { error: 'That user could not be found in this business.' });
+  const owner = isOwnerRole(context.authority.role);
+  if (isOwnerRole(target.role) && !owner) {
     return fail(403, { error: 'Only the owner can change owner schedule access.' });
   }
-  if (isManagerRole(target?.role) && !canManageManagerAccounts(locals)) {
+  if (isManagerRole(target.role) && !owner && !context.authority.capabilities.includes('manage_managers')) {
     return fail(403, { error: 'Manage Managers access is required to change manager schedule access.' });
   }
 
-  const existing = await db
-    .prepare(
-      `
-      SELECT department
-      FROM user_schedule_departments
-      WHERE user_id = ? AND department = ? AND COALESCE(business_id, ?) = ?
-      LIMIT 1
-      `
-    )
-    .bind(userId, department, businessId, businessId)
-    .first<{ department: string }>();
-
-  if (existing) {
-    await db.batch([
-      db
-        .prepare(
-          `
-          DELETE FROM user_schedule_departments
-          WHERE user_id = ? AND department = ? AND COALESCE(business_id, ?) = ?
-          `
-        )
-        .bind(userId, department, businessId, businessId),
-      db
-        .prepare(
-          `
-          DELETE FROM user_schedule_roles
-          WHERE business_id = ? AND user_id = ?
-            AND role_definition_id IN (
-              SELECT id FROM schedule_role_definitions
-              WHERE business_id = ? AND department = ?
-            )
-          `
-        )
-        .bind(businessId, userId, businessId, department)
-    ]);
-
-    return { success: true, message: 'Schedule department removed.' };
-  }
-
-  await db
-    .prepare(
-      `
-      INSERT INTO user_schedule_departments (user_id, department, updated_at, business_id)
-      VALUES (?, ?, ?, ?)
-      `
-    )
-    .bind(userId, department, Math.floor(Date.now() / 1000), businessId)
-    .run();
-
-  return { success: true, message: 'Schedule department assigned.' };
+  const scope = scheduleWriteGuard(context);
+  const now = Math.floor(Date.now() / 1000);
+  const result = await commitHrFileWrite(db, request, context.authority, {
+    sessionId: context.sessionId, action: 'employee_schedule_department_updated', targetUserId: userId,
+    metadata: { department, assigned: !target.assigned },
+    condition: `(${scope.sql}) AND (SELECT proof FROM (${scheduleDepartmentTargetSql})) IS ?`,
+    values: [...scope.values, ...targetValues, target.proof],
+    writes: auditId => target.assigned ? [
+      db.prepare(`DELETE FROM user_schedule_departments WHERE business_id = ? AND user_id = ?
+        AND department = ? AND ${hrFileWriteGuard}`).bind(businessId, userId, department, auditId),
+      db.prepare(`DELETE FROM user_schedule_roles WHERE business_id = ? AND user_id = ?
+        AND role_definition_id IN (SELECT id FROM schedule_role_definitions WHERE business_id = ? AND department = ?)
+        AND ${hrFileWriteGuard}`).bind(businessId, userId, businessId, department, auditId)
+    ] : [db.prepare(`INSERT INTO user_schedule_departments (user_id, department, updated_at, business_id)
+        SELECT ?, ?, ?, ? WHERE ${hrFileWriteGuard}`).bind(userId, department, now, businessId, auditId)]
+  });
+  if (result === 'changed') return fail(409, { error: 'Schedule access changed. Refresh and try again.' });
+  if (result !== 'saved') return fail(503, { error: 'Schedule access could not be saved. Please try again.' });
+  return { success: true, message: target.assigned ? 'Schedule department removed.' : 'Schedule department assigned.' };
 }
-
 type HrEditAuthority = NonNullable<Awaited<ReturnType<typeof readHrFileAuthority>>>;
 
 function hrTargetHierarchyError(authority: HrEditAuthority, targetRole: string, targetUserId: string, permissions: boolean) {

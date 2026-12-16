@@ -14,7 +14,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
     returnEmployeeOnboardingPackage,sendEmployeeOnboardingPackage,installStandardEmployeeOnboardingTemplate,
     deleteEmployeeOnboardingTemplateItem,uploadCompletedI9,updateEmployeeEmploymentRecord,updateBusinessPosition,
     saveEmployeePosPermissions,addEmployeeCertification,deleteEmployeeCertification,
-    addEmployeeVerificationCheck,updateEmployeeVerificationCheck} from './src/lib/server/admin.ts';
+    addEmployeeVerificationCheck,updateEmployeeVerificationCheck,toggleScheduleDepartmentApproval} from './src/lib/server/admin.ts';
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pauseNext=false,waiting=false;
   export default {async fetch(request,bindings) {
@@ -98,6 +98,27 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'hr-
       limitedPos:(await raw.prepare("SELECT count(*) n FROM employee_pos_permissions WHERE business_id='a' AND user_id='limited'").first()).n,
       audits:(await raw.prepare("SELECT action FROM account_audit_logs WHERE action LIKE 'employee_certification_%' OR action LIKE 'employee_verification_%' OR action='employee_pos_permissions_updated'").all()).results
     });
+    if(path==='/department-setup'){
+      const statements=[];
+      for(const business of ['a','b'])for(const department of ['Kitchen','Service']){
+        statements.push(raw.prepare('INSERT INTO schedule_departments(id,business_id,name,created_at,updated_at) VALUES(?,?,?,?,?)').bind(business+'-'+department,business,department,now,now));
+        statements.push(raw.prepare('INSERT INTO schedule_role_definitions(id,business_id,department,role_name,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business+'-'+department,business,department,'Team',now,now));
+      }
+      statements.push(raw.prepare("INSERT INTO user_schedule_departments(business_id,user_id,department,updated_at) VALUES('b','employee','Kitchen',?)").bind(now));
+      statements.push(raw.prepare("INSERT INTO user_schedule_roles(business_id,user_id,role_definition_id,updated_at) VALUES('b','employee','b-Kitchen',?)").bind(now));
+      await raw.batch(statements);return Response.json({ok:true});
+    }
+    if(path==='/department-fail'){await raw.exec("CREATE TRIGGER fixture_department_failure BEFORE INSERT ON user_schedule_departments WHEN NEW.business_id='a' BEGIN SELECT RAISE(ABORT,'isolated assignment failure');END");return Response.json({ok:true});}
+    if(path==='/department-clear'){await raw.exec('DROP TRIGGER IF EXISTS fixture_department_failure');return Response.json({ok:true});}
+    if(path==='/department-inspect')return Response.json({
+      departments:(await raw.prepare("SELECT business_id,department FROM user_schedule_departments WHERE user_id='employee' ORDER BY business_id,department").all()).results,
+      roles:(await raw.prepare("SELECT business_id,role_definition_id FROM user_schedule_roles WHERE user_id='employee' ORDER BY business_id,role_definition_id").all()).results,
+      audits:(await raw.prepare("SELECT action FROM account_audit_logs WHERE action='employee_schedule_department_updated'").all()).results
+    });
+    if(path==='/department'){
+      const result=await toggleScheduleDepartmentApproval(post({user_id:url.searchParams.get('target')||'employee',department:'Kitchen'}),owner);
+      return Response.json({status:result.status||200,success:result.success||false});
+    }
     if(path==='/employment'){
       const result=await updateEmployeeEmploymentRecord(post({user_id:'employee',employment_status:url.searchParams.get('status')||'active'}),owner);
       return Response.json({status:result.status||200,success:result.success||false});
@@ -212,5 +233,19 @@ try{
   assert.equal((await request('/hr-record?action=delete-cert')).success,true);
   const hrAfter=await request('/hr-record-inspect');assert.equal(hrAfter.certs.length,0);assert.equal(hrAfter.checks[0].status,'approved');assert.equal(hrAfter.audits.length,5);
   console.log('PASS actual Workers/D1 HR edits enforce permissions, tenant scope, live sessions, holds and atomic audit');
+  await request('/department-setup');
+  const departmentBefore=await request('/department-inspect');
+  assert.equal((await paused('/department',async()=>{await request('/revoke-session');})).status,409);
+  assert.deepEqual(await request('/department-inspect'),departmentBefore);await request('/restore-session');
+  await request('/department-fail');assert.equal((await request('/department')).status,503);
+  assert.deepEqual(await request('/department-inspect'),departmentBefore);await request('/department-clear');
+  assert.equal((await request('/department?target=foreign')).status,404);
+  assert.equal((await request('/department')).success,true);
+  assert.equal((await request('/department')).success,true);
+  const departmentAfter=await request('/department-inspect');
+  assert.deepEqual(departmentAfter.departments,departmentBefore.departments);
+  assert.deepEqual(departmentAfter.roles,departmentBefore.roles);
+  assert.equal(departmentAfter.audits.length,2);
+  console.log('PASS actual Workers/D1 department access rejects revoked sessions, rolls back failures and preserves the other tenant');
   console.log('PASS actual Workers/D1/R2: four-form packet, independent employer I-9 upload, encrypted profile, official PDF uploads, immutable accepted/replacement versions, installation and save/review races, atomic failure rollback and tenant preservation');
 }finally{await runtime.dispose();}
