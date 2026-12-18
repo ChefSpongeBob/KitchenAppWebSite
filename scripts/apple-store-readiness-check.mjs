@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { hasLinkedCustomerSupportDeclaration, hasValidCollectedDataPurposes } from './apple-privacy-manifest-check.mjs';
 
 const root = process.cwd();
 const checks = [];
@@ -60,6 +61,9 @@ expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS privacy manifest source include
     source.includes('NSPrivacyCollectedDataTypeDeviceID') &&
     source.includes('NSPrivacyCollectedDataTypePurposeAppFunctionality');
 });
+
+expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS collected-data purposes use Apple-listed values', hasValidCollectedDataPurposes);
+expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS declares linked customer-support request data', hasLinkedCustomerSupportDeclaration);
 
 expect('src/routes/+layout.svelte', 'public footer links Apple review URLs', (source) =>
   source.includes('href="/support"') &&
