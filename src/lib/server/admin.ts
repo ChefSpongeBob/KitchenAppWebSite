@@ -74,6 +74,7 @@ import {
 } from '#lib/server/itemAttachments.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
 import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
+import { DOCUMENT_MEDIA_APP_ORIGINS, documentMediaReferenceSql } from '#lib/server/documentMediaReferences.ts';
 import { normalizeFormText, normalizePlainTextInput } from '#lib/server/inputSanitizer.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
@@ -456,7 +457,12 @@ function normalizeCategoryName(value: string) {
 
 function documentMediaKeyFromUrl(fileUrl: string) {
   const prefix = '/api/documents/media/';
-  if (!fileUrl.startsWith(prefix)) return null;
+  if (!fileUrl.startsWith(prefix)) {
+    const url = new URL(fileUrl);
+    if (!DOCUMENT_MEDIA_APP_ORIGINS.some(origin => origin === url.origin)) return null;
+    fileUrl = url.pathname;
+    if (!fileUrl.startsWith(prefix)) return null;
+  }
   const encoded = fileUrl.slice(prefix.length).trim();
   if (!encoded) return null;
   return encoded
@@ -465,13 +471,17 @@ function documentMediaKeyFromUrl(fileUrl: string) {
     .join('/');
 }
 
-async function deleteUnreferencedDocumentMedia(db: D1, locals: App.Locals, businessId: string, fileUrl: string | string[]) {
+export async function deleteUnreferencedDocumentMedia(db: D1, locals: App.Locals, businessId: string, fileUrl: string | string[]) {
   if (!locals.MEDIA_BUCKET) return;
   const candidates = new Map<string, string>();
   for (const url of typeof fileUrl === 'string' ? [fileUrl] : fileUrl) {
     try {
       const key = documentMediaKeyFromUrl(url);
-      if (key?.startsWith(`businesses/${businessId}/documents/`) || key?.startsWith(`businesses/${businessId}/employee-onboarding/`)) candidates.set(url, key);
+      if (key?.startsWith(`businesses/${businessId}/documents/`) || key?.startsWith(`businesses/${businessId}/employee-onboarding/`) ||
+        key?.startsWith(`businesses/${businessId}/branding/`)) {
+        const canonicalUrl = `/api/documents/media/${key.split('/').map(encodeURIComponent).join('/')}`;
+        candidates.set(canonicalUrl, key);
+      }
     } catch { /* Malformed legacy URLs do not authorize object deletion. */ }
   }
   const urls = Array.from(candidates.keys());
@@ -479,15 +489,15 @@ async function deleteUnreferencedDocumentMedia(db: D1, locals: App.Locals, busin
   for (let offset = 0; offset < urls.length; offset += 1000) {
     const unreferenced = await db.prepare(`
       SELECT value AS url FROM json_each(?2) candidate
-      WHERE NOT EXISTS (SELECT 1 FROM documents WHERE business_id = ?1 AND file_url = candidate.value)
-        AND NOT EXISTS (SELECT 1 FROM businesses WHERE id = ?1 AND sidebar_logo_url = candidate.value)
-        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_template_items WHERE business_id = ?1 AND source_file_url = candidate.value)
-        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_items WHERE business_id = ?1 AND (file_url = candidate.value OR source_file_url = candidate.value))
-        AND NOT EXISTS (SELECT 1 FROM employee_compliance_documents WHERE business_id = ?1 AND file_url = candidate.value)
-        AND NOT EXISTS (SELECT 1 FROM employee_i9_verifications WHERE business_id = ?1 AND completed_i9_file_url = candidate.value)
-        AND NOT EXISTS (SELECT 1 FROM employee_i9_document_copies WHERE business_id = ?1 AND file_url = candidate.value)
+      WHERE NOT EXISTS (SELECT 1 FROM documents WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
+        AND NOT EXISTS (SELECT 1 FROM businesses WHERE id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'sidebar_logo_url')})
+        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_template_items WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'source_file_url')})
+        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_items WHERE business_id = ?1 AND (${documentMediaReferenceSql('candidate.value')} OR ${documentMediaReferenceSql('candidate.value', 'source_file_url')}))
+        AND NOT EXISTS (SELECT 1 FROM employee_compliance_documents WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
+        AND NOT EXISTS (SELECT 1 FROM employee_i9_verifications WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'completed_i9_file_url')})
+        AND NOT EXISTS (SELECT 1 FROM employee_i9_document_copies WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
         AND NOT EXISTS (SELECT 1 FROM employee_onboarding_revisions WHERE business_id = ?1
-          AND (file_url = candidate.value OR source_file_url = candidate.value))
+          AND (${documentMediaReferenceSql('candidate.value')} OR ${documentMediaReferenceSql('candidate.value', 'source_file_url')}))
     `).bind(businessId, JSON.stringify(urls.slice(offset, offset + 1000))).all<{ url: string }>();
     const keys = (unreferenced.results ?? []).map(row => candidates.get(row.url)!);
     if (keys.length) await locals.MEDIA_BUCKET.delete(keys.length === 1 ? keys[0] : keys);
@@ -3914,18 +3924,28 @@ export async function deleteCreatorCategory(request: Request, locals: App.Locals
   const files = deleteWithContent && editorType === 'document'
     ? (await db.prepare(`SELECT DISTINCT file_url FROM documents WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?`)
       .bind(businessId, category).all<{ file_url: string | null }>()).results : [];
-  await db.batch([
+  const guardDocuments = deleteWithContent && editorType === 'document';
+  const holdCondition = guardDocuments ? ` AND ${workspaceExpiryAllowed('documents.business_id')}` : '';
+  const registryHoldCondition = guardDocuments ? ` AND NOT EXISTS (
+    SELECT 1 FROM documents WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?
+      AND NOT ${workspaceExpiryAllowed('documents.business_id')})` : '';
+  const results = await db.batch([
+    ...(guardDocuments ? [db.prepare(`SELECT EXISTS (
+      SELECT 1 FROM documents WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?
+        AND NOT ${workspaceExpiryAllowed('documents.business_id')}) AS held`).bind(businessId, category)] : []),
     ...(deleteWithContent ? [
       db.prepare(`DELETE FROM item_attachments WHERE business_id = ? AND target_type = ?
-        AND target_id IN (SELECT CAST(id AS TEXT) FROM ${table} WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?)`)
+        AND target_id IN (SELECT CAST(id AS TEXT) FROM ${table} WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?${holdCondition})`)
         .bind(businessId, editorType === 'recipe' ? 'recipe' : 'document', businessId, category),
-      db.prepare(`DELETE FROM ${table} WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?`)
+      db.prepare(`DELETE FROM ${table} WHERE business_id = ? AND TRIM(COALESCE(category, '')) = ?${holdCondition}`)
         .bind(businessId, category)
     ] : []),
-    db
-    .prepare(`DELETE FROM creator_category_registry WHERE business_id = ? AND editor_type = ? AND category = ?`)
-    .bind(businessId, editorType, category)
+    db.prepare(`DELETE FROM creator_category_registry WHERE business_id = ? AND editor_type = ? AND category = ?${registryHoldCondition}`)
+      .bind(businessId, editorType, category, ...(guardDocuments ? [businessId, category] : []))
   ]);
+  if (guardDocuments && Number((results[0].results?.[0] as { held?: number } | undefined)?.held ?? 0)) {
+    return fail(409, { error: 'Documents cannot be deleted while records are on hold.' });
+  }
   await deleteUnreferencedDocumentMedia(db, locals, businessId, (files ?? []).map(file => file.file_url ?? ''))
     .catch(() => console.warn('Document media cleanup unavailable.'));
 
@@ -4894,18 +4914,54 @@ export async function createDocument(request: Request, locals: App.Locals) {
   if (!fileUrl) {
     return fail(400, { error: 'Upload a PDF or image file before saving.' });
   }
+  let directMediaKey: string | null = null;
   try {
-    const url = new URL(fileUrl, 'https://crimini.invalid');
+    const url = new URL(fileUrl, request.url);
     if (!['http:', 'https:'].includes(url.protocol)) {
       return fail(400, { error: 'Use a valid document link or upload a file.' });
     }
+    const appOrigins = new Set([new URL(request.url).origin, 'https://criminiops.com',
+      'https://criminikitchenappwebsite.pages.dev']);
+    if (locals.env?.APP_BASE_URL) {
+      try { appOrigins.add(new URL(locals.env.APP_BASE_URL).origin); } catch { /* Ignore an invalid optional origin. */ }
+    }
+    if (!uploadedUrl && appOrigins.has(url.origin) && url.pathname.startsWith('/api/documents/media/')) {
+      directMediaKey = documentMediaKeyFromUrl(url.pathname);
+      if (!directMediaKey || directMediaKey.startsWith('/') || directMediaKey.includes('..') || directMediaKey.includes('\\')) {
+        return fail(400, { error: 'Use a valid document link or upload a file.' });
+      }
+      if (directMediaKey.startsWith('businesses/') && !directMediaKey.startsWith(`businesses/${businessId}/`)) {
+        return fail(404, { error: 'Document file not found.' });
+      }
+      fileUrl = `/api/documents/media/${directMediaKey.split('/').map(encodeURIComponent).join('/')}`;
+    }
   } catch {
     return fail(400, { error: 'Use a valid document link or upload a file.' });
+  }
+  if (directMediaKey) {
+    if (!locals.MEDIA_BUCKET) return fail(503, { error: 'Document storage is unavailable.' });
+    try {
+      if (!await locals.MEDIA_BUCKET.head(directMediaKey)) {
+        return fail(409, { error: 'This document file is no longer available. Upload it again.' });
+      }
+    } catch {
+      return fail(503, { error: 'Document storage is unavailable.' });
+    }
   }
 
   const now = Math.floor(Date.now() / 1000);
 
   await ensureCreatorCategoryRegistry(db);
+  const referenceGuard = directMediaKey ? `WHERE (
+    EXISTS (SELECT 1 FROM documents WHERE business_id = ?11 AND ${documentMediaReferenceSql('?12')})
+    OR EXISTS (SELECT 1 FROM businesses WHERE id = ?11 AND ${documentMediaReferenceSql('?12', 'sidebar_logo_url')})
+    OR EXISTS (SELECT 1 FROM employee_onboarding_template_items WHERE business_id = ?11 AND ${documentMediaReferenceSql('?12', 'source_file_url')})
+    OR EXISTS (SELECT 1 FROM employee_onboarding_items WHERE business_id = ?11 AND (${documentMediaReferenceSql('?12')} OR ${documentMediaReferenceSql('?12', 'source_file_url')}))
+    OR EXISTS (SELECT 1 FROM employee_compliance_documents WHERE business_id = ?11 AND ${documentMediaReferenceSql('?12')})
+    OR EXISTS (SELECT 1 FROM employee_i9_verifications WHERE business_id = ?11 AND ${documentMediaReferenceSql('?12', 'completed_i9_file_url')})
+    OR EXISTS (SELECT 1 FROM employee_i9_document_copies WHERE business_id = ?11 AND ${documentMediaReferenceSql('?12')})
+    OR EXISTS (SELECT 1 FROM employee_onboarding_revisions WHERE business_id = ?11 AND (${documentMediaReferenceSql('?12')} OR ${documentMediaReferenceSql('?12', 'source_file_url')}))
+  )` : '';
   try {
     const results = await db.batch([db
     .prepare(
@@ -4913,11 +4969,13 @@ export async function createDocument(request: Request, locals: App.Locals) {
       INSERT INTO documents (
         id, slug, title, section, category, content, file_url, is_active, created_at, updated_at, business_id
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      ${referenceGuard}
       ON CONFLICT(business_id, slug) DO NOTHING
       `
     )
-    .bind(crypto.randomUUID(), slug, title, section, category, content || null, fileUrl || null, isActive, now, now, businessId),
+    .bind(crypto.randomUUID(), slug, title, section, category, content || null, fileUrl || null, isActive, now, now, businessId,
+      ...(directMediaKey ? [fileUrl] : [])),
     db.prepare(`INSERT OR IGNORE INTO creator_category_registry (id, business_id, editor_type, category, created_at)
       SELECT ?, ?, 'document', ?, ? WHERE changes() = 1`)
       .bind(crypto.randomUUID(), businessId, category, now)
@@ -4925,6 +4983,11 @@ export async function createDocument(request: Request, locals: App.Locals) {
     if (!results[0].meta.changes) {
       if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
         .catch(() => console.warn('Document upload cleanup unavailable.'));
+      if (directMediaKey) {
+        const duplicate = await db.prepare('SELECT 1 AS found FROM documents WHERE business_id = ? AND slug = ?')
+          .bind(businessId, slug).first<{ found: number }>();
+        if (!duplicate) return fail(409, { error: 'This document file is no longer available. Upload it again.' });
+      }
       return fail(400, { error: 'A document or menu with this name already exists.' });
     }
   } catch (error) {
@@ -5006,6 +5069,7 @@ export async function updateDocument(request: Request, locals: App.Locals) {
       UPDATE OR IGNORE documents
       SET slug = ?, title = ?, section = ?, category = ?, content = ?, file_url = ?, is_active = ?, updated_at = ?
       WHERE id = ? AND business_id = ? AND ${documentWriteCondition}
+        ${uploadedUrl ? `AND ${workspaceExpiryAllowed('documents.business_id')}` : ''}
       `
     )
     .bind(slug, title, section, category, content || null, fileUrl || null, isActive, Math.floor(Date.now() / 1000), id, businessId,
@@ -5017,7 +5081,7 @@ export async function updateDocument(request: Request, locals: App.Locals) {
     if (!results[0].meta.changes) {
       if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
         .catch(() => console.warn('Document upload cleanup unavailable.'));
-      return fail(409, { error: 'This document changed. Refresh and try again.' });
+      return fail(409, { error: 'This document changed or its records are on hold. Refresh and try again.' });
     }
   } catch (error) {
     if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
@@ -5054,12 +5118,14 @@ export async function deleteDocument(request: Request, locals: App.Locals) {
 
   const results = await db.batch([
     db.prepare(`DELETE FROM item_attachments WHERE business_id = ? AND target_type = 'document' AND target_id = ?
-      AND EXISTS (SELECT 1 FROM documents WHERE id = ? AND business_id = ? AND ${documentWriteCondition})`)
+      AND EXISTS (SELECT 1 FROM documents WHERE id = ? AND business_id = ? AND ${documentWriteCondition}
+        AND ${workspaceExpiryAllowed('documents.business_id')})`)
       .bind(businessId, id, id, businessId, ...documentWriteBindings(existing)),
-    db.prepare(`DELETE FROM documents WHERE id = ? AND business_id = ? AND ${documentWriteCondition}`)
+    db.prepare(`DELETE FROM documents WHERE id = ? AND business_id = ? AND ${documentWriteCondition}
+      AND ${workspaceExpiryAllowed('documents.business_id')}`)
       .bind(id, businessId, ...documentWriteBindings(existing))
   ]);
-  if (!results[1].meta.changes) return fail(409, { error: 'This document changed. Refresh and try again.' });
+  if (!results[1].meta.changes) return fail(409, { error: 'This document changed or its records are on hold. Refresh and try again.' });
 
   await deleteUnreferencedDocumentMedia(db, locals, businessId, existing.file_url ?? '')
     .catch(() => console.warn('Document media cleanup unavailable.'));

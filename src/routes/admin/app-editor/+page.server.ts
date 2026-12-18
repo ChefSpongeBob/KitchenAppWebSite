@@ -1,19 +1,9 @@
 import { fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import { requireAdmin } from '#lib/server/admin.ts';
+import { deleteUnreferencedDocumentMedia, requireAdmin } from '#lib/server/admin.ts';
 import { ensureBusinessSchema } from '#lib/server/business.ts';
 
 const BRAND_MEDIA_PREFIX = '/api/documents/media/';
-
-function mediaKeyFromUrl(url: string) {
-  if (!url.startsWith(BRAND_MEDIA_PREFIX)) return null;
-  const encoded = url.slice(BRAND_MEDIA_PREFIX.length).trim();
-  if (!encoded) return null;
-  return encoded
-    .split('/')
-    .map((part) => decodeURIComponent(part))
-    .join('/');
-}
 
 function extensionFromFilename(name: string) {
   const trimmed = name.trim();
@@ -42,12 +32,17 @@ async function uploadBrandLogo(
   const typeExtension = extensionFromContentType(contentType);
   const extension = filenameExtension || typeExtension || 'jpg';
   const key = `businesses/${businessId}/branding/sidebar-logo-${Date.now()}-${crypto.randomUUID()}.${extension}`;
-  await bucket.put(key, await file.arrayBuffer(), {
-    httpMetadata: {
-      contentType: contentType === 'image/pjpeg' ? 'image/jpeg' : contentType,
-      cacheControl: 'public, max-age=31536000, immutable'
-    }
-  });
+  try {
+    await bucket.put(key, await file.arrayBuffer(), {
+      httpMetadata: {
+        contentType: contentType === 'image/pjpeg' ? 'image/jpeg' : contentType,
+        cacheControl: 'public, max-age=31536000, immutable'
+      }
+    });
+  } catch (error) {
+    await bucket.delete(key).catch(() => console.warn('Brand logo cleanup unavailable.'));
+    throw error;
+  }
 
   const encodedKey = key
     .split('/')
@@ -122,24 +117,20 @@ export const actions: Actions = {
     const existing = await db
       .prepare(
         `
-        SELECT sidebar_logo_url
+        SELECT name, sidebar_logo_url
         FROM businesses
         WHERE id = ?
         LIMIT 1
         `
       )
       .bind(locals.businessId)
-      .first<{ sidebar_logo_url: string | null }>();
+      .first<{ name: string; sidebar_logo_url: string | null }>();
 
-    let logoUrl = existing?.sidebar_logo_url ?? null;
-    const existingKey = mediaKeyFromUrl(logoUrl ?? '');
-
-    if (removeLogo) {
-      if (existingKey && locals.MEDIA_BUCKET) {
-        await locals.MEDIA_BUCKET.delete(existingKey);
-      }
-      logoUrl = null;
-    }
+    if (!existing) return fail(404, { error: 'Restaurant not found.' });
+    const businessId = locals.businessId;
+    const previousLogoUrl = existing.sidebar_logo_url;
+    let logoUrl = removeLogo ? null : previousLogoUrl;
+    let uploadedUrl = '';
 
     const upload = formData.get('sidebar_logo');
     if (upload instanceof File && upload.size > 0) {
@@ -157,23 +148,41 @@ export const actions: Actions = {
         return fail(503, { error: 'Media bucket is not configured. Logo upload is unavailable.' });
       }
 
-      const uploaded = await uploadBrandLogo(locals.MEDIA_BUCKET, locals.businessId, upload);
-      if (existingKey && existingKey !== uploaded.key) {
-        await locals.MEDIA_BUCKET.delete(existingKey);
+      try {
+        const uploaded = await uploadBrandLogo(locals.MEDIA_BUCKET, businessId, upload);
+        logoUrl = uploaded.url;
+        uploadedUrl = uploaded.url;
+      } catch {
+        return fail(503, { error: 'Logo upload is unavailable. Please try again.' });
       }
-      logoUrl = uploaded.url;
     }
 
-    await db
-      .prepare(
-        `
-        UPDATE businesses
-        SET name = ?, sidebar_logo_url = ?, updated_at = ?
-        WHERE id = ?
-        `
-      )
-      .bind(businessName, logoUrl, Math.floor(Date.now() / 1000), locals.businessId)
-      .run();
+    try {
+      const result = await db
+        .prepare(
+          `
+          UPDATE businesses
+          SET name = ?, sidebar_logo_url = ?, updated_at = ?
+          WHERE id = ? AND name IS ? AND sidebar_logo_url IS ?
+          `
+        )
+        .bind(businessName, logoUrl, Math.floor(Date.now() / 1000), businessId, existing.name, previousLogoUrl)
+        .run();
+      if (!result.meta.changes) {
+        if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+          .catch(() => console.warn('Brand logo cleanup unavailable.'));
+        return fail(409, { error: 'Branding changed. Refresh and try again.' });
+      }
+    } catch {
+      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+        .catch(() => console.warn('Brand logo cleanup unavailable.'));
+      return fail(503, { error: 'Branding could not be saved. Please try again.' });
+    }
+
+    if (previousLogoUrl && previousLogoUrl !== logoUrl) {
+      await deleteUnreferencedDocumentMedia(db, locals, businessId, previousLogoUrl)
+        .catch(() => console.warn('Brand logo cleanup unavailable.'));
+    }
 
     locals.businessName = businessName;
     locals.businessLogoUrl = logoUrl;

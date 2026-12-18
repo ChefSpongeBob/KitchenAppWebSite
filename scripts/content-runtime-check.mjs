@@ -14,9 +14,11 @@ const { build } = runtimeTools('esbuild');
 const { Miniflare } = runtimeTools('miniflare');
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), sourcefile: 'content-runtime-fixture.ts', contents: `
-  import {createListSection,createRecipe,updateRecipe,createDocument,deleteCreatorCategory,approveWhiteboard,createTodo} from './src/lib/server/admin.ts';
+  import {createListSection,createRecipe,updateRecipe,createDocument,deleteDocument,deleteCreatorCategory,approveWhiteboard,createTodo} from './src/lib/server/admin.ts';
+  import {actions as branding} from './src/routes/admin/app-editor/+page.server.ts';
   import {setListItemCompletion} from './src/lib/server/history.ts';
   import {POST as whiteboard} from './src/routes/api/whiteboard/+server.ts';
+  import {GET as getDocumentMedia} from './src/routes/api/documents/media/[...key]/+server.ts';
   let ready=false;const removed=[];
   export default {async fetch(request,env) {
     const db=env.DB;
@@ -35,6 +37,42 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
       ready=true;
     }
     const body=await request.json();
+    if(body.operation==='seed-document-media') {
+      const now=Math.floor(Date.now()/1000);
+      for (const file of ['shared','unused']) {
+        const key='businesses/a/documents/'+file+'.pdf';
+        await env.MEDIA.put(key,'isolated fixture');
+        await db.prepare("INSERT INTO documents (id,business_id,slug,title,section,category,file_url,created_at,updated_at) VALUES (?,? ,?,?,'Docs','Docs',?,?,?)")
+          .bind('source-'+file,'a','source-'+file,'Source '+file,(file==='shared'?'https://criminiops.com':'')+'/api/documents/media/'+key,now,now).run();
+      }
+      return Response.json({ok:true});
+    }
+    if(body.operation==='seed-shared-logo') {
+      const now=Math.floor(Date.now()/1000),key='businesses/a/branding/shared.jpg',url='/api/documents/media/'+key;
+      await env.MEDIA.put(key,'isolated logo');
+      await db.prepare('UPDATE businesses SET sidebar_logo_url=? WHERE id=?').bind(url,'a').run();
+      await db.prepare("INSERT INTO documents (id,business_id,slug,title,section,category,file_url,created_at,updated_at) VALUES ('shared-logo','a','shared-logo','Shared logo','Docs','Docs',?,?,?)").bind(url,now,now).run();
+      return Response.json({ok:true});
+    }
+    if(body.operation==='inspect-shared-logo') {
+      const row=await db.prepare("SELECT sidebar_logo_url FROM businesses WHERE id='a'").first();
+      return Response.json({logo:row.sidebar_logo_url,object:!!(await env.MEDIA.head('businesses/a/branding/shared.jpg'))});
+    }
+    if(body.operation==='document-hold') {
+      const now=Math.floor(Date.now()/1000);
+      await db.prepare("INSERT INTO privacy_record_holds (id,scope,business_id,reason_code,created_by,created_at) VALUES ('runtime-hold','workspace','a','legal','a',?)").bind(now).run();
+      return Response.json({ok:true});
+    }
+    if(body.operation==='release-document-hold') {
+      await db.prepare("UPDATE privacy_record_holds SET released_at=? WHERE id='runtime-hold'").bind(Math.floor(Date.now()/1000)).run();
+      return Response.json({ok:true});
+    }
+    if(body.operation==='clear-document-fixture') {
+      await db.prepare('DELETE FROM documents WHERE business_id=?').bind('a').run();
+      const listed=await env.MEDIA.list();
+      if(listed.objects.length) await env.MEDIA.delete(listed.objects.map(item=>item.key));
+      return Response.json({ok:true});
+    }
     if(body.operation==='inspect-media') {
       const listed=await env.MEDIA.list();
       return Response.json({keys:listed.objects.map(item=>item.key),
@@ -59,7 +97,11 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     if(body.failure)await db.exec(failures[body.failure]);
     if(body.operation==='clear'){await db.exec('DROP TRIGGER fixture_failure');return Response.json({ok:true});}
     const locals={DB:db,env,businessId:'a',userId:'a',userRole:'admin',businessRole:'owner',businessPermissionTemplate:'owner',
-      MEDIA_BUCKET:{async delete(keys){removed.push(...(Array.isArray(keys)?keys:[keys]));}}};
+      MEDIA_BUCKET:{async head(key){return env.MEDIA.head(key);},async delete(keys){removed.push(...(Array.isArray(keys)?keys:[keys]));return env.MEDIA.delete(keys);}}};
+    if(body.operation==='open-shared') {
+      const key='businesses/a/documents/shared.pdf';
+      return getDocumentMedia({params:{key},locals:{...locals,env:{...env,DOC_MEDIA:env.MEDIA}},request:new Request('https://criminiops.com/api/documents/media/'+key)});
+    }
     const upload=body.operation==='upload-document';
     if(upload) locals.MEDIA_BUCKET=body.fields.failPut ? {
       async put(key,stream,options){await env.MEDIA.put(key,stream,options);throw Error('lost upload response');},
@@ -79,6 +121,8 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
         :body.operation==='moderate'?await approveWhiteboard(form,locals)
         :body.operation==='todo'?await createTodo(form,locals)
         :body.operation==='document'||upload?await createDocument(form,locals)
+        :body.operation==='delete-document'?await deleteDocument(form,locals)
+        :body.operation==='remove-logo'?await branding.save_branding({request:form,locals})
         :body.operation==='delete-category'?await deleteCreatorCategory(form,locals)
         :await whiteboard({locals,request:new Request('https://fixture.example.invalid/api/whiteboard',{method:'POST',body:JSON.stringify(body.fields)})});
       return result instanceof Response?result:Response.json(result);
@@ -125,12 +169,28 @@ try{
   assert.equal((await inspect()).votes.find(row=>row.id==='a').votes,1);
   assert.equal((await action('todo',{title:'Task',assigned_to:'b'})).status,400);
   assert.equal((await inspect()).tasks,0);assert.deepEqual((await inspect()).foreignKeys,[]);
+  await action('seed-document-media');
+  const legacyMedia=await dispatch('open-shared');
+  assert.equal(legacyMedia.status,200);assert.equal(await legacyMedia.text(),'isolated fixture');
   for(const [title,category,file] of [['Keep','Docs','shared'],['Remove','Docs','unused'],['Shared','Other','shared']]){
     assert.equal((await action('document',{title,category,file_url:'/api/documents/media/businesses/a/documents/'+file+'.pdf'})).success,true);
   }
+  await action('document-hold');
+  assert.equal((await action('delete-category',{editor_type:'document',category:'Docs',delete_with_content:1})).status,409);
+  assert.deepEqual((await inspect()).removed,[]);
+  await action('release-document-hold');
   assert.equal((await action('delete-category',{editor_type:'document',category:'Docs',delete_with_content:1})).success,true);
   assert.deepEqual((await inspect()).removed,['businesses/a/documents/unused.pdf']);
+  assert.equal((await action('document',{title:'Stale link',file_url:'/api/documents/media/businesses/a/documents/unused.pdf'})).status,409);
   assert.deepEqual((await inspect()).foreignKeys,[]);
+  await action('clear-document-fixture');
+  await action('seed-shared-logo');
+  assert.equal((await action('remove-logo',{business_name:'a',remove_logo:'1'})).success,true);
+  assert.deepEqual(await action('inspect-shared-logo'),{logo:null,object:true});
+  assert.equal((await action('delete-document',{id:'shared-logo'})).success,true);
+  assert.deepEqual(await action('inspect-shared-logo'),{logo:null,object:false});
+  assert.deepEqual((await inspect()).foreignKeys,[]);
+  console.log('PASS actual Workers/D1/R2: removing a shared logo preserves its object until the final document reference is deleted');
   const file={title:'Uploaded handbook',name:'handbook.pdf',mime:'application/pdf'};
   assert.equal((await action('upload-document',{...file,bytes:'<html>not a PDF</html>'})).status,400);
   assert.deepEqual((await action('inspect-media')).keys,[]);

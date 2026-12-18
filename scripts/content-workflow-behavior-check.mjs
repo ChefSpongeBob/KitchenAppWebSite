@@ -43,7 +43,7 @@ async function check(name, run) {
     insert('item_attachments', { id: 'attach-' + business, business_id: business, source_type: 'list_item', source_item_id: 'item-' + business, target_type: 'recipe', target_id: business === 'a' ? '1' : '2', created_at: now });
   }
   const locals = { DB: db, env: { DB: db }, businessId: 'a', userId: 'owner-a', userRole: 'admin', businessRole: 'owner', businessPermissionTemplate: 'owner',
-    MEDIA_BUCKET: { async put(key) { objects.add(key); }, async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key); } } };
+    MEDIA_BUCKET: { async head(key) { return objects.has(key) ? { key } : null; }, async put(key) { objects.add(key); }, async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key); } } };
   try {
     await run({ test, db, sqlite, now, insert, events, objects, locals, load, admin: load('src/lib/server/admin.ts'), request: formRequest });
     assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
@@ -230,16 +230,21 @@ for (const domain of ['preplists', 'inventory', 'orders']) await check(domain + 
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM item_attachments WHERE source_item_id=?').get(item.id).n, 0);
 });
 await check('menu file is routed to Menu, not Docs, and document media is private with safe types', async ({ admin, load, locals, request, sqlite }) => {
-  const url = '/api/documents/media/businesses/a/documents/menu.pdf';
-  assert.equal((await admin.createDocument(request({ title: 'Dinner (May)', category: 'Menu', section: 'Menu', file_url: url }), locals)).success, true);
+  const menuForm = new FormData();
+  menuForm.set('title', 'Dinner (May)'); menuForm.set('category', 'Menu'); menuForm.set('section', 'Menu');
+  menuForm.set('file', pdfFile('menu.pdf'));
+  assert.equal((await admin.createDocument(new Request('https://criminiops.com/admin/creator', { method: 'POST', body: menuForm }), locals)).success, true);
+  const url = sqlite.prepare("SELECT file_url FROM documents WHERE title='Dinner (May)' AND business_id='a'").get().file_url;
   const docs = await load('src/routes/docs/+page.server.ts').load({ locals });
   assert.equal(docs.docs.some(row => row.file_url === url), false);
   const menu = await load('src/routes/menu/+page.server.ts').load({ locals });
   assert.ok(JSON.stringify(menu).includes(url));
   const media = load('src/routes/api/documents/media/[...key]/+server.ts');
-  const get = async (type, business = 'a') => media.GET({ params: { key: 'businesses/a/documents/menu.pdf' }, locals: { ...locals, businessId: business,
+  const get = async (type, business = 'a') => media.GET({ params: { key: url.slice('/api/documents/media/'.length) }, locals: { ...locals, businessId: business,
     env: { DB: locals.DB, DOC_MEDIA: { async get() { return { body: 'fixture', httpMetadata: { contentType: type }, httpEtag: 'fixture' }; } } } }, request: new Request('https://criminiops.com' + url) });
   assert.equal((await get('application/pdf')).headers.get('content-type'), 'application/pdf');
+  sqlite.prepare("UPDATE documents SET file_url=? WHERE title='Dinner (May)' AND business_id='a'").run('https://criminiops.com' + url);
+  assert.equal((await get('application/pdf')).headers.get('content-type'), 'application/pdf', 'Previously saved absolute links remain accessible');
   assert.equal((await get('text/html')).headers.get('content-type'), 'application/octet-stream');
   assert.equal((await get('text/html')).headers.get('content-disposition'), 'attachment');
   assert.equal((await get('application/pdf', 'b')).status, 404);

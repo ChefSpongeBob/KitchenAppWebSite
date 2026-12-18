@@ -226,8 +226,8 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
         `
         SELECT id, slug, section, category
         FROM documents
-        WHERE file_url = ?
-          AND business_id = ?
+        WHERE file_url IN (?1, 'https://criminiops.com' || ?1, 'https://criminikitchenappwebsite.pages.dev' || ?1)
+          AND business_id = ?2
           AND COALESCE(is_active, 1) = 1
         `
       )
@@ -245,8 +245,8 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
           `
           SELECT id
           FROM businesses
-          WHERE id = ?
-            AND sidebar_logo_url = ?
+          WHERE id = ?1
+            AND sidebar_logo_url IN (?2, 'https://criminiops.com' || ?2, 'https://criminikitchenappwebsite.pages.dev' || ?2)
           LIMIT 1
           `
         )
