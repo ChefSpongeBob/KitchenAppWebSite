@@ -29,6 +29,7 @@
   import { installWorkspaceIntent } from "#lib/client/workspaceIntent.ts";
   import { WORKSPACE_CHANGED_MESSAGE } from "#lib/workspaceIntent.ts";
   import { pushToast } from "#lib/client/toasts.ts";
+  import { PUSH_REGISTRATION_ENABLED } from "#lib/pushAvailability.ts";
 
   type FeatureAwareNavItem = NavItem & {
     featureKey?: AppFeatureKey;
@@ -293,7 +294,7 @@
       currentPath.startsWith("/app")
   );
   $: effectiveThemeMode = isStaffRoute ? "dark" : isAppChromeRoute ? themeMode : "light";
-  $: if (browser && isAppChromeRoute && data.user?.pushNotificationsEnabled) {
+  $: if (browser && PUSH_REGISTRATION_ENABLED && isAppChromeRoute && data.user?.pushNotificationsEnabled) {
     startNativePushRegistration().catch((error) => {
       console.error("Push registration failed:", error);
     });

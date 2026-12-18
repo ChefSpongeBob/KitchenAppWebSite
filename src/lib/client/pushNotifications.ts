@@ -1,6 +1,7 @@
 import { browser } from '$app/env';
 import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
+import { PUSH_REGISTRATION_ENABLED } from '#lib/pushAvailability.ts';
 
 let registrationStarted = false;
 
@@ -22,7 +23,7 @@ async function postJson(path: string, payload: Record<string, unknown>) {
 }
 
 export async function registerNativePushNotifications() {
-  if (!browser || registrationStarted) return;
+  if (!PUSH_REGISTRATION_ENABLED || !browser || registrationStarted) return;
   const platform = nativePlatform();
   if (platform === 'unknown') return;
 

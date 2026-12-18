@@ -60,7 +60,7 @@
 		"test:authorization-capabilities": "node ./scripts/authorization-capability-check.mjs",
 		"test:operational-events": "node ./scripts/operational-events-check.mjs",
 		"test:email-system": "node ./scripts/email-system-check.mjs",
-		"test:native-push": "node ./scripts/native-push-check.mjs",
+		"test:native-push": "node ./scripts/native-push-check.mjs && node ./scripts/native-push-preference-behavior-check.mjs && node ./scripts/native-push-preference-runtime-check.mjs",
 		"test:temperature-monitoring": "node ./scripts/temperature-monitoring-check.mjs",
 		"test:tenant-isolation": "node ./scripts/tenant-isolation-check.mjs && node ./scripts/tenant-data-behavior-check.mjs && node ./scripts/feature-access-behavior-check.mjs && node ./scripts/content-storage-behavior-check.mjs && node ./scripts/client-resource-behavior-check.mjs",
 		"test:db-governance": "node ./scripts/db-governance-check.mjs",

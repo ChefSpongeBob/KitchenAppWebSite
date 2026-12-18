@@ -169,7 +169,7 @@ export async function registerPushDevice(db: DB, input: PushDeviceInput) {
   const platform = normalizePushPlatform(input.platform);
   const deviceId = cleanText(input.deviceId, 180) || null;
 
-  await db
+  const result = await db
     .prepare(
       `
       INSERT INTO push_notification_devices (
@@ -188,7 +188,10 @@ export async function registerPushDevice(db: DB, input: PushDeviceInput) {
         last_seen_at,
         revoked_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL
+      WHERE EXISTS (SELECT 1 FROM user_preferences WHERE user_id = ? AND push_updates = 1)
+        AND EXISTS (SELECT 1 FROM business_users bu JOIN users u ON u.id = bu.user_id
+          WHERE bu.business_id = ? AND bu.user_id = ? AND bu.is_active = 1 AND u.is_active = 1)
       ON CONFLICT(business_id, user_id, token_hash) DO UPDATE SET
         platform = excluded.platform,
         device_token = excluded.device_token,
@@ -213,12 +216,14 @@ export async function registerPushDevice(db: DB, input: PushDeviceInput) {
       cleanText(input.appVersion, 80),
       now,
       now,
-      now
+      now,
+      userId,
+      businessId,
+      userId
     )
     .run();
 
-  await setPushPreference(db, userId, true);
-  return tokenHash;
+  return Number(result.meta?.changes ?? 0) > 0 ? tokenHash : null;
 }
 
 export async function revokePushDevice(
@@ -296,7 +301,6 @@ export async function revokePushDevicesForUser(db: DB, businessId: string, userI
     )
     .bind(now, now, businessId, userId)
     .run();
-  await setPushPreference(db, userId, false);
   return Number(result.meta?.changes ?? 0);
 }
 
@@ -305,12 +309,15 @@ export async function loadActivePushDevicesForUser(db: DB, businessId: string, u
   const rows = await db
     .prepare(
       `
-      SELECT *
-      FROM push_notification_devices
-      WHERE business_id = ?
-        AND user_id = ?
-        AND is_active = 1
-      ORDER BY last_seen_at DESC, updated_at DESC
+      SELECT d.*
+      FROM push_notification_devices d
+      WHERE d.business_id = ?
+        AND d.user_id = ?
+        AND d.is_active = 1
+        AND EXISTS (SELECT 1 FROM user_preferences p WHERE p.user_id = d.user_id AND p.push_updates = 1)
+        AND EXISTS (SELECT 1 FROM business_users bu JOIN users u ON u.id = bu.user_id
+          WHERE bu.business_id = d.business_id AND bu.user_id = d.user_id AND bu.is_active = 1 AND u.is_active = 1)
+      ORDER BY d.last_seen_at DESC, d.updated_at DESC
       `
     )
     .bind(businessId, userId)

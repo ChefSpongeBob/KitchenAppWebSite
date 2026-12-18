@@ -38,10 +38,12 @@ expect('src/lib/server/pushNotifications.ts', 'server push helper hashes, regist
   source.includes('ON CONFLICT(business_id, user_id, token_hash)')
 );
 
-expect('src/routes/api/push/register/+server.ts', 'push registration endpoint is authenticated and tenant scoped', (source) =>
+expect('src/routes/api/push/register/+server.ts', 'push registration is authenticated and unavailable while deferred', (source) =>
   source.includes('locals.userId') &&
   source.includes('locals.businessId') &&
   source.includes('registerPushDevice') &&
+  source.includes('PUSH_REGISTRATION_ENABLED') &&
+  source.includes('status: 503') &&
   source.includes('cache-control')
 );
 
@@ -52,7 +54,8 @@ expect('src/routes/api/push/revoke/+server.ts', 'push revoke endpoint is authent
   source.includes('cache-control')
 );
 
-expect('src/lib/client/pushNotifications.ts', 'native client requests permission and registers tokens', (source) =>
+expect('src/lib/client/pushNotifications.ts', 'native client retains gated permission and registration logic', (source) =>
+  source.includes('PUSH_REGISTRATION_ENABLED') &&
   source.includes("@capacitor/push-notifications") &&
   source.includes('PushNotifications.checkPermissions') &&
   source.includes('PushNotifications.requestPermissions') &&
@@ -75,11 +78,16 @@ expect('src/routes/+layout.server.ts', 'layout sends push preference to client c
   source.includes('pushNotificationsEnabled')
 );
 
-expect('src/routes/+layout.svelte', 'app chrome starts native push only when opted in', (source) =>
+expect('src/routes/+layout.svelte', 'app chrome does not start native push while registration is deferred', (source) =>
+  source.includes('PUSH_REGISTRATION_ENABLED') &&
   source.includes('startNativePushRegistration') &&
   source.includes('registerNativePushNotifications') &&
   source.includes('pushNotificationsEnabled') &&
   source.includes('isAppChromeRoute')
+);
+
+expect('src/lib/pushAvailability.ts', 'push registration remains disabled until a separate release', (source) =>
+  /PUSH_REGISTRATION_ENABLED\s*=\s*false/.test(source)
 );
 
 expect('src/lib/server/tenant.ts', 'tenant readiness tracks push devices', (source) =>
