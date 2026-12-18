@@ -5,7 +5,8 @@ export function lifecycleReturnPath(value: string | null): string | null {
     const url = new URL(value, 'https://lifecycle.invalid');
     if (url.origin !== 'https://lifecycle.invalid' || url.hash || !['/account-deletion', '/ownership-transfer'].includes(url.pathname)) return null;
     for (const [name, item] of url.searchParams) {
-      if (!['request', 'transfer', 'business', 'code', 'completed'].includes(name) || url.searchParams.getAll(name).length !== 1 ||
+      if ((name === 'closure_after' && url.pathname !== '/account-deletion') ||
+        !['request', 'transfer', 'business', 'code', 'completed', 'closure_after'].includes(name) || url.searchParams.getAll(name).length !== 1 ||
         !(name === 'code' ? /^[a-f0-9]{64}$/ : /^[a-zA-Z0-9_-]{1,128}$/).test(item)) return null;
     }
     return url.pathname + url.search;

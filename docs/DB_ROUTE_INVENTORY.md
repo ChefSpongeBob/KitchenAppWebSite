@@ -313,6 +313,26 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
 
 ## Full Table Catalog
 
+### account_business_closures
+
+**Columns**
+  - `id` TEXT (PK)
+  - `request_id` TEXT (NOT NULL)
+  - `business_id` TEXT (NOT NULL)
+  - `owner_user_id` TEXT (NOT NULL)
+  - `business_name` TEXT (NOT NULL)
+  - `status` TEXT (NOT NULL)
+  - `requested_at` INTEGER (NOT NULL)
+  - `updated_at` INTEGER (NOT NULL)
+  - `records_confirmed_at` INTEGER
+  - `closed_at` INTEGER
+  - `closed_by` TEXT
+
+**Code Usage**
+  - `src/lib/server/accountLifecycle.ts` [owner confirmation, audited Staff closure, account-deletion guard]
+  - `src/lib/server/storeBilling.ts` [prevent closed restaurant reactivation]
+  - `migrations/0122_account_business_closures.sql` [schema, indexes and reactivation guards]
+
 ### account_audit_logs
 
 **Columns**

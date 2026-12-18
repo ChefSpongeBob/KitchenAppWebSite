@@ -631,56 +631,25 @@ export async function refreshBusinessBillingState(db: D1, businessId: string) {
 }
 
 export async function applyVerifiedEntitlementsToBusiness(db: D1, businessId: string) {
-	const entitlements = await readBusinessEntitlements(db, businessId);
-	const now = Math.floor(Date.now() / 1000);
-	const active = entitlements.filter(
-		(entitlement) =>
-			(entitlement.status === 'active' || entitlement.status === 'grace_period') &&
-			(!entitlement.expires_at || entitlement.expires_at > now)
-	);
-	const planPriority: Record<string, number> = { starter: 1, growth: 2, enterprise: 3 };
-	const activePlan = active
-		.filter((entitlement) => entitlement.plan_tier)
-		.sort((a, b) => planPriority[b.plan_tier ?? ''] - planPriority[a.plan_tier ?? ''])[0];
-
-	if (!activePlan) return { applied: false };
-
-	const addOnTempMonitoring = active.some(
-		(entitlement) => entitlement.addon_temp_monitoring === 1 && !entitlement.plan_tier
-	);
-
-	await db
-		.prepare(
-			`
-      UPDATE businesses
-      SET plan_tier = ?,
-          status = 'active',
-          addon_temp_monitoring = ?,
-          updated_at = ?
-      WHERE id = ?
-    `
-		)
-		.bind(
-			activePlan.plan_tier,
-			addOnTempMonitoring ? 1 : 0,
-			now,
-			businessId
-		)
-		.run();
-
-	await db
-		.prepare(
-			`
-      UPDATE business_trials
-      SET status = 'active',
-          converted_at = COALESCE(converted_at, ?),
-          denial_reason = NULL,
-          updated_at = ?
-      WHERE business_id = ?
-    `
-		)
-		.bind(now, now, businessId)
-		.run();
-
-	return { applied: true, planTier: activePlan.plan_tier };
+  const entitlements = await readBusinessEntitlements(db, businessId);
+  const now = Math.floor(Date.now() / 1000);
+  const active = entitlements.filter((entitlement) =>
+    (entitlement.status === 'active' || entitlement.status === 'grace_period') &&
+    (!entitlement.expires_at || entitlement.expires_at > now)
+  );
+  const planPriority: Record<string, number> = { starter: 1, growth: 2, enterprise: 3 };
+  const activePlan = active.filter((entitlement) => entitlement.plan_tier)
+    .sort((a, b) => planPriority[b.plan_tier ?? ''] - planPriority[a.plan_tier ?? ''])[0];
+  if (!activePlan) return { applied: false };
+  const addOnTempMonitoring = active.some((entitlement) => entitlement.addon_temp_monitoring === 1 && !entitlement.plan_tier);
+  const result = await db.batch([
+    db.prepare(`UPDATE businesses SET plan_tier = ?, status = 'active', addon_temp_monitoring = ?, updated_at = ?
+      WHERE id = ? AND NOT EXISTS (SELECT 1 FROM account_business_closures c
+        WHERE c.business_id = businesses.id AND c.status = 'closed')`)
+      .bind(activePlan.plan_tier, addOnTempMonitoring ? 1 : 0, now, businessId),
+    db.prepare(`UPDATE business_trials SET status = 'active', converted_at = COALESCE(converted_at, ?),
+      denial_reason = NULL, updated_at = ? WHERE business_id = ? AND changes() = 1`)
+      .bind(now, now, businessId)
+  ]);
+  return result[0].meta.changes === 1 ? { applied: true, planTier: activePlan.plan_tier } : { applied: false };
 }

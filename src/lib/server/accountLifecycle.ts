@@ -138,7 +138,9 @@ export async function deletionPlan(db: DB, row: DeletionState) {
   if (row.fulfilled_at) return { blockers, canFulfill: false, fulfilled: true, holds: [] };
   if (!userId || !row.identity_verified_at || row.identity_verified_at <= now - DAY) blockers.push('Current account verification is required.');
   const state = userId ? await db.prepare(`SELECT (${accountProofSql}) AS proof,
-    (SELECT COUNT(*) FROM business_users WHERE user_id = ? AND role = 'owner') AS ownerships,
+    (SELECT COUNT(*) FROM business_users bu WHERE bu.user_id = ? AND bu.role = 'owner'
+      AND COALESCE(bu.is_active, 1) = 1 AND NOT EXISTS (SELECT 1 FROM account_business_closures c
+        WHERE c.business_id = bu.business_id AND c.owner_user_id = bu.user_id AND c.status = 'closed')) AS ownerships,
     (SELECT COUNT(*) FROM platform_staff_members WHERE user_id = ? AND is_active = 1) AS staff,
     (SELECT COUNT(*) FROM users WHERE id = ? AND COALESCE(is_active, 1) = 1 AND deleted_at IS NULL) AS active`)
     .bind(userId, userId, userId, userId).first<{ proof: string; ownerships: number; staff: number; active: number }>() : null;
@@ -157,11 +159,157 @@ export async function deletionPlan(db: DB, row: DeletionState) {
   return { blockers, canFulfill: blockers.length === 0 && row.request_scope === 'user', fulfilled: false, holds: holds.slice(0, 50) };
 }
 
+
+export type AccountClosure = {
+  id: string; request_id: string; business_id: string; owner_user_id: string; business_name: string;
+  status: 'requested' | 'withdrawn' | 'closed'; requested_at: number; updated_at: number;
+  records_confirmed_at: number | null; closed_at: number | null; closed_by: string | null;
+};
+
+export async function listAccountClosures(db: DB, requestId: string, userId: string, rawAfter: string | null = null) {
+  const after = rawAfter ? lifecycleId(rawAfter) : '';
+  const result = await db.prepare(`SELECT c.id, c.request_id, c.business_id, c.owner_user_id, c.business_name, c.status,
+      c.requested_at, c.updated_at, c.records_confirmed_at, c.closed_at, c.closed_by
+    FROM account_business_closures c WHERE c.request_id = ? AND c.owner_user_id = ?
+      AND c.status IN ('requested', 'closed') AND c.id > ? ORDER BY c.id LIMIT 51`)
+    .bind(lifecycleId(requestId), userId, after).all<AccountClosure>();
+  const items = result.results.slice(0, 50);
+  return { items, after: after || null, next: result.results.length > 50 ? items[49].id : null };
+}
+
+export async function listOwnedClosureBusinesses(db: DB, requestId: string, userId: string, rawAfter: string | null = null) {
+  const after = rawAfter ? lifecycleId(rawAfter) : '';
+  const result = await db.prepare(`SELECT b.id, b.name, c.id AS closure_id, c.status AS closure_status,
+      EXISTS (SELECT 1 FROM business_users other JOIN users u ON u.id = other.user_id
+        WHERE other.business_id = b.id AND other.user_id != bu.user_id AND other.role = 'owner'
+          AND COALESCE(other.is_active, 1) = 1 AND COALESCE(u.is_active, 1) = 1 AND u.deleted_at IS NULL) AS other_owner
+    FROM business_users bu JOIN businesses b ON b.id = bu.business_id
+    LEFT JOIN account_business_closures c ON c.business_id = b.id AND c.owner_user_id = bu.user_id
+      AND c.request_id = ? AND c.status IN ('requested', 'closed')
+    WHERE bu.user_id = ? AND bu.role = 'owner' AND COALESCE(bu.is_active, 1) = 1 AND b.id > ?
+    ORDER BY b.id LIMIT 51`).bind(lifecycleId(requestId), userId, after).all<{
+      id: string; name: string; closure_id: string | null; closure_status: 'requested' | 'closed' | null; other_owner: number }>();
+  const items = result.results.slice(0, 50);
+  return { items, after: after || null, next: result.results.length > 50 ? items[49].id : null };
+}
+
+export async function requestAccountBusinessClosure(locals: App.Locals, request: Request, input: FormData) {
+  const actor = await lifecycleActor(locals, request, input.get('password'));
+  const id = lifecycleId(String(input.get('request_id') ?? ''));
+  const businessId = lifecycleId(String(input.get('business_id') ?? ''));
+  const name = input.get('business_name');
+  if (typeof name !== 'string' || !name || name.length > 240 || input.get('confirm') !== 'CLOSE' || input.get('understand') !== 'yes')
+    error(400, 'Confirm the restaurant and acknowledge the closure details.');
+  const row = await deletionState(actor.db, id), proof = await sha256Hex(actor.proof);
+  if (!row || row.request_scope !== 'user' || row.verified_user_id !== actor.userId || !row.identity_verified_at ||
+      row.identity_verified_at <= actor.now - DAY || row.verified_account_proof !== proof || row.fulfilled_at || row.status === 'closed')
+    error(409, 'Verify this account deletion request again.');
+  const closureId = crypto.randomUUID(), audit = crypto.randomUUID(), { db, now } = actor;
+  await lifecycleCommit(db, 'account_audit_logs', audit, [
+    db.prepare(`INSERT INTO account_audit_logs(id, business_id, actor_user_id, action, metadata_json, created_at)
+      SELECT ?, ?, ?, 'account_business_closure_requested', ?, ? WHERE ${liveSessionSql}
+      AND (${accountProofSql}) IS ? AND EXISTS (SELECT 1 FROM account_deletion_requests r
+        WHERE r.id = ? AND r.request_scope = 'user' AND r.verified_user_id = ? AND r.verified_account_proof = ?
+          AND r.review_revision = ? AND r.identity_verified_at > MAX(?, unixepoch() - ?)
+          AND r.fulfilled_at IS NULL AND r.status != 'closed')
+      AND EXISTS (SELECT 1 FROM business_users bu JOIN businesses b ON b.id = bu.business_id
+        WHERE bu.business_id = ? AND bu.user_id = ? AND bu.role = 'owner'
+          AND COALESCE(bu.is_active, 1) = 1 AND b.name = ?)
+      AND NOT EXISTS (SELECT 1 FROM business_users other JOIN users u ON u.id = other.user_id
+        WHERE other.business_id = ? AND other.user_id != ? AND other.role = 'owner'
+          AND COALESCE(other.is_active, 1) = 1 AND COALESCE(u.is_active, 1) = 1 AND u.deleted_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM account_business_closures c WHERE c.business_id = ? AND c.status IN ('requested', 'closed'))`)
+      .bind(audit, businessId, actor.userId, JSON.stringify({ requestId: id, closureId }), now,
+        actor.userId, actor.sessionId, now, actor.userId, actor.proof,
+        id, actor.userId, proof, row.review_revision, now - DAY, DAY, businessId, actor.userId, name,
+        businessId, actor.userId, businessId),
+    db.prepare(`INSERT INTO account_business_closures(id, request_id, business_id, owner_user_id, business_name,
+        status, requested_at, updated_at) SELECT ?, ?, ?, ?, ?, 'requested', ?, ? WHERE ${selfGuard}`)
+      .bind(closureId, id, businessId, actor.userId, name, now, now, audit),
+    db.prepare(`UPDATE account_deletion_requests SET review_revision = review_revision + 1, updated_at = ?
+      WHERE id = ? AND ${selfGuard}`).bind(now, id, audit)
+  ]);
+}
+
+export async function withdrawAccountBusinessClosure(locals: App.Locals, input: FormData) {
+  const actor = await lifecycleActor(locals), id = lifecycleId(String(input.get('request_id') ?? ''));
+  const closureId = lifecycleId(String(input.get('closure_id') ?? ''));
+  const audit = crypto.randomUUID(), { db, now } = actor;
+  await lifecycleCommit(db, 'account_audit_logs', audit, [
+    db.prepare(`INSERT INTO account_audit_logs(id, business_id, actor_user_id, action, metadata_json, created_at)
+      SELECT ?, c.business_id, ?, 'account_business_closure_withdrawn', ?, ? FROM account_business_closures c
+      WHERE c.id = ? AND c.request_id = ? AND c.owner_user_id = ? AND c.status = 'requested'
+        AND ${liveSessionSql} AND (${accountProofSql}) IS ?`)
+      .bind(audit, actor.userId, JSON.stringify({ requestId: id, closureId }), now, closureId, id, actor.userId,
+        actor.userId, actor.sessionId, now, actor.userId, actor.proof),
+    db.prepare(`UPDATE account_business_closures SET status = 'withdrawn', updated_at = ?
+      WHERE id = ? AND request_id = ? AND ${selfGuard}`).bind(now, closureId, id, audit),
+    db.prepare(`UPDATE account_deletion_requests SET review_revision = review_revision + 1, updated_at = ?
+      WHERE id = ? AND fulfilled_at IS NULL AND ${selfGuard}`).bind(now, id, audit)
+  ]);
+}
+
+
 async function staffContext(locals: App.Locals) {
   const staff = await requireStaffStepUp(locals, ['owner']);
   if (!locals.sessionId) error(403, 'Staff verification required.');
   const now = nowSeconds();
   return { db: locals.DB, staff, now, values: staffChangeBindings(staff, locals.sessionId, now, ['owner', 'owner']) };
+}
+
+export async function closeAccountBusiness(locals: App.Locals, id: string, input: FormData) {
+  const { db, staff, now, values } = await staffContext(locals);
+  if (input.get('confirm') !== 'CLOSE' || input.get('records_ready') !== 'yes')
+    error(400, 'Confirm the record handoff and type CLOSE.');
+  const requestId = lifecycleId(id), closureId = lifecycleId(String(input.get('closure_id') ?? ''));
+  const revision = Number(input.get('review_revision')), row = await deletionState(db, requestId);
+  const closure = await db.prepare(`SELECT * FROM account_business_closures
+    WHERE id = ? AND request_id = ?`).bind(closureId, requestId).first<AccountClosure>();
+  if (!row || !closure || row.request_scope !== 'user' || row.verified_user_id !== closure.owner_user_id)
+    error(409, 'Refresh the verified request.');
+  if (closure.status === 'closed') return;
+  if (closure.status !== 'requested' || !Number.isSafeInteger(revision) || revision !== row.review_revision ||
+      !row.identity_verified_at || row.identity_verified_at <= now - DAY || row.fulfilled_at || row.status === 'closed')
+    error(409, 'Refresh the request and verify the account again.');
+  const owner = await db.prepare(`SELECT (${accountProofSql}) AS proof FROM users WHERE id = ?`)
+    .bind(closure.owner_user_id, closure.owner_user_id).first<{ proof: string }>();
+  if (!owner || await sha256Hex(owner.proof) !== row.verified_account_proof)
+    error(409, 'The owner account changed. Verify the request again.');
+  const audit = crypto.randomUUID(), ownerId = closure.owner_user_id;
+  await lifecycleCommit(db, 'platform_staff_audit', audit, [
+    db.prepare(`INSERT INTO platform_staff_audit(id, actor_user_id, action, business_id, reason, created_at)
+      SELECT ?, ?, 'account_business_closure_completed', c.business_id, ?, ?
+      FROM account_business_closures c
+      JOIN account_deletion_requests r ON r.id = c.request_id
+      JOIN business_users bu ON bu.business_id = c.business_id AND bu.user_id = c.owner_user_id
+      JOIN businesses b ON b.id = c.business_id
+      JOIN users u ON u.id = c.owner_user_id
+      WHERE c.id = ? AND c.request_id = ? AND c.owner_user_id = ? AND c.status = 'requested'
+        AND r.request_scope = 'user' AND r.verified_user_id = c.owner_user_id AND r.verified_account_proof = ?
+        AND r.review_revision = ? AND r.identity_verified_at > MAX(?, unixepoch() - ?)
+        AND r.fulfilled_at IS NULL AND r.status != 'closed'
+        AND (${accountProofSql}) IS ?
+        AND bu.role = 'owner' AND COALESCE(bu.is_active, 1) = 1 AND COALESCE(u.is_active, 1) = 1
+        AND u.deleted_at IS NULL AND b.name = c.business_name
+        AND NOT EXISTS (SELECT 1 FROM business_users other JOIN users ou ON ou.id = other.user_id
+          WHERE other.business_id = c.business_id AND other.user_id != c.owner_user_id AND other.role = 'owner'
+            AND COALESCE(other.is_active, 1) = 1 AND COALESCE(ou.is_active, 1) = 1 AND ou.deleted_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM privacy_record_holds h WHERE h.released_at IS NULL AND
+          ((h.scope = 'user' AND h.user_id = c.owner_user_id) OR (h.scope = 'workspace' AND h.business_id = c.business_id)))
+        AND ${STAFF_CHANGE_AUTHORITY_SQL}`)
+      .bind(audit, staff.userId, `Request ${requestId}; closure ${closureId}`, now,
+        closureId, requestId, ownerId, row.verified_account_proof, revision, now - DAY, DAY, ownerId, owner.proof, ...values),
+    db.prepare(`UPDATE business_trials SET status = 'canceled', canceled_at = COALESCE(canceled_at, ?),
+      cancellation_reason = 'account_closure', updated_at = ? WHERE business_id = ? AND ${receiptGuard}`)
+      .bind(now, now, closure.business_id, audit),
+    db.prepare(`UPDATE businesses SET status = 'canceled', updated_at = ? WHERE id = ? AND ${receiptGuard}`)
+      .bind(now, closure.business_id, audit),
+    db.prepare(`UPDATE account_business_closures SET status = 'closed', records_confirmed_at = ?, closed_at = ?,
+      closed_by = ?, updated_at = ? WHERE id = ? AND request_id = ? AND ${receiptGuard}`)
+      .bind(now, now, staff.userId, now, closureId, requestId, audit),
+    db.prepare(`UPDATE account_deletion_requests SET review_revision = review_revision + 1, updated_at = ?
+      WHERE id = ? AND ${receiptGuard}`).bind(now, requestId, audit)
+  ]);
 }
 
 export async function changeDeletionHold(locals: App.Locals, id: string, input: FormData) {
@@ -211,7 +359,10 @@ export async function fulfillAccountDeletion(locals: App.Locals, id: string, inp
       AND EXISTS (SELECT 1 FROM account_deletion_requests WHERE id = ? AND review_revision = ?
         AND verified_user_id = ? AND verified_account_proof = ? AND identity_verified_at > MAX(?, unixepoch() - ?)
         AND request_scope = 'user' AND status != 'closed' AND fulfilled_at IS NULL)
-      AND (${accountProofSql}) IS ? AND NOT EXISTS (SELECT 1 FROM business_users WHERE user_id = ? AND role = 'owner')
+      AND (${accountProofSql}) IS ? AND NOT EXISTS (SELECT 1 FROM business_users bu
+         WHERE bu.user_id = ? AND bu.role = 'owner' AND COALESCE(bu.is_active, 1) = 1
+         AND NOT EXISTS (SELECT 1 FROM account_business_closures c WHERE c.business_id = bu.business_id
+           AND c.owner_user_id = bu.user_id AND c.status = 'closed'))
       AND NOT EXISTS (SELECT 1 FROM platform_staff_members WHERE user_id = ? AND is_active = 1)
       AND NOT EXISTS (SELECT 1 FROM privacy_record_holds WHERE user_id = ? AND released_at IS NULL)
       AND NOT EXISTS (SELECT 1 FROM privacy_record_holds h WHERE h.scope = 'workspace'
@@ -222,6 +373,8 @@ export async function fulfillAccountDeletion(locals: App.Locals, id: string, inp
       is_active = 0, email_verified_at = NULL, deleted_at = ?, updated_at = ? WHERE id = ? AND ${receiptGuard}`)
       .bind('', retiredIdentity, now, now, userId, audit),
     db.prepare(`UPDATE business_users SET is_active = 0, updated_at = ? WHERE user_id = ? AND ${receiptGuard}`).bind(now, userId, audit),
+    db.prepare(`UPDATE account_business_closures SET status = 'withdrawn', updated_at = ?
+      WHERE owner_user_id = ? AND status = 'requested' AND ${receiptGuard}`).bind(now, userId, audit),
     ...['password_resets', 'sessions', 'devices', 'user_preferences', 'push_notification_devices'].map(table =>
       db.prepare(`DELETE FROM ${table} WHERE user_id = ? AND ${receiptGuard}`).bind(userId, audit)),
     db.prepare(`DELETE FROM user_invites WHERE email_normalized = ? AND ${receiptGuard}`).bind(account.email.toLowerCase(), audit),

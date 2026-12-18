@@ -684,88 +684,31 @@ export async function getBusinessTrialAccess(
 }
 
 export async function convertBusinessToPaid(
-	db: D1,
-	args: {
-		businessId: string;
-		ownerUserId?: string | null;
-		planTier: 'starter' | 'growth' | 'enterprise';
-		addOnTempMonitoring: boolean;
-		now?: number;
-	}
+  db: D1,
+  args: {
+    businessId: string;
+    ownerUserId?: string | null;
+    planTier: 'starter' | 'growth' | 'enterprise';
+    addOnTempMonitoring: boolean;
+    now?: number;
+  }
 ) {
-	await ensureTrialSchema(db);
-	const now = args.now ?? Math.floor(Date.now() / 1000);
-
-	await db
-		.prepare(
-			`
-      UPDATE businesses
-      SET plan_tier = ?,
-          status = 'active',
-          addon_temp_monitoring = ?,
-          updated_at = ?
-      WHERE id = ?
-    `
-		)
-		.bind(
-			args.planTier,
-			args.addOnTempMonitoring ? 1 : 0,
-			now,
-			args.businessId
-		)
-		.run();
-
-	const existing = await db
-		.prepare(
-			`
-      SELECT business_id
-      FROM business_trials
-      WHERE business_id = ?
-      LIMIT 1
-    `
-		)
-		.bind(args.businessId)
-		.first<{ business_id: string }>();
-
-	if (existing) {
-		await db
-			.prepare(
-				`
-          UPDATE business_trials
-          SET status = 'active',
-              converted_at = ?,
-              canceled_at = NULL,
-              cancellation_reason = NULL,
-              denial_reason = NULL,
-              updated_at = ?
-          WHERE business_id = ?
-        `
-			)
-			.bind(now, now, args.businessId)
-			.run();
-		return;
-	}
-
-	await db
-		.prepare(
-			`
-      INSERT INTO business_trials (
-        business_id,
-        owner_user_id,
-        status,
-        trial_started_at,
-        trial_ends_at,
-        converted_at,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, 'active', ?, ?, ?, ?, ?)
-    `
-		)
-		.bind(args.businessId, args.ownerUserId ?? null, now, now, now, now, now)
-		.run();
+  await ensureTrialSchema(db);
+  const now = args.now ?? Math.floor(Date.now() / 1000);
+  const result = await db.batch([
+    db.prepare(`UPDATE businesses SET plan_tier = ?, status = 'active', addon_temp_monitoring = ?, updated_at = ?
+      WHERE id = ? AND NOT EXISTS (SELECT 1 FROM account_business_closures c
+        WHERE c.business_id = businesses.id AND c.status = 'closed')`)
+      .bind(args.planTier, args.addOnTempMonitoring ? 1 : 0, now, args.businessId),
+    db.prepare(`INSERT INTO business_trials (business_id, owner_user_id, status, trial_started_at, trial_ends_at,
+        converted_at, created_at, updated_at)
+      SELECT ?, ?, 'active', ?, ?, ?, ?, ? WHERE changes() = 1
+      ON CONFLICT(business_id) DO UPDATE SET status = 'active', converted_at = excluded.converted_at,
+        canceled_at = NULL, cancellation_reason = NULL, denial_reason = NULL, updated_at = excluded.updated_at`)
+      .bind(args.businessId, args.ownerUserId ?? null, now, now, now, now, now)
+  ]);
+  return result[0].meta.changes === 1 && result[1].meta.changes === 1;
 }
-
 const cancellationAuthoritySql = `SELECT json_object(
   'role', bu.role, 'template', COALESCE(bp.base_template, bu.permission_template, bu.role, 'staff'),
   'position', bu.position_id, 'status', b.status,

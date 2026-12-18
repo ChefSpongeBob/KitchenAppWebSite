@@ -5,9 +5,9 @@ import { requireStaffStepUp } from '#lib/server/platformStaff.ts';
 import { readStaffForm } from '#lib/server/platformStaffForm.ts';
 import { checkRateLimit } from '#lib/server/security.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
-import { changeDeletionHold, fulfillAccountDeletion, sendDeletionCompletion } from '#lib/server/accountLifecycle.ts';
+import { changeDeletionHold, fulfillAccountDeletion, sendDeletionCompletion, closeAccountBusiness } from '#lib/server/accountLifecycle.ts';
 
-const lifecycleAction = (kind: 'hold' | 'fulfill' | 'notice') => async ({ locals, request, url }: Parameters<Actions[string]>[0]) => {
+const lifecycleAction = (kind: 'hold' | 'fulfill' | 'notice' | 'close_business') => async ({ locals, request, url }: Parameters<Actions[string]>[0]) => {
   try {
     const staff = await requireStaffStepUp(locals, ['owner']);
     const limit = await checkRateLimit(locals.DB, { action: 'staff-account-lifecycle', identifier: staff.userId,
@@ -16,6 +16,7 @@ const lifecycleAction = (kind: 'hold' | 'fulfill' | 'notice') => async ({ locals
     const input = await readStaffForm(request), id = url.searchParams.get('request') ?? '';
     if (kind === 'hold') await changeDeletionHold(locals, id, input);
     else if (kind === 'fulfill') await fulfillAccountDeletion(locals, id, input, url.origin);
+    else if (kind === 'close_business') await closeAccountBusiness(locals, id, input);
     else await sendDeletionCompletion(locals, id, url.origin);
   } catch (err) {
     if (isHttpError(err)) return fail(err.status, { error: err.body.message });
@@ -28,7 +29,7 @@ const lifecycleAction = (kind: 'hold' | 'fulfill' | 'notice') => async ({ locals
 export const load: PageServerLoad = async ({ locals, url }) => {
   try {
     const id = url.searchParams.get('request');
-    return id ? { detail: await loadDeletionRequest(locals, id), queue: null }
+    return id ? { detail: await loadDeletionRequest(locals, id, url.searchParams.get('closure_after')), queue: null }
       : { detail: null, queue: await listDeletionRequests(locals, url) };
   } catch (err) {
     if (isHttpError(err)) throw err;
@@ -39,6 +40,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 
 export const actions: Actions = {
   hold: lifecycleAction('hold'),
+  close_business: lifecycleAction('close_business'),
   fulfill: lifecycleAction('fulfill'),
   notice: lifecycleAction('notice'),
   review: async ({ locals, request, url }) => {

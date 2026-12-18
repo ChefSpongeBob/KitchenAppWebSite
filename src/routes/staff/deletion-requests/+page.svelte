@@ -31,6 +31,29 @@
       <div><dt>Confirmation Email</dt><dd>{data.detail.lifecycle.noticeStatus === 'accepted' ? 'Accepted by email provider' : data.detail.lifecycle.noticeStatus === 'failed' ? 'Send failed' : 'Not sent'}</dd></div>
     </dl>
     {#each data.detail.lifecycle.plan.blockers as blocker}<p class="staff-note">{blocker}</p>{/each}
+    {#each data.detail.lifecycle.closures.items as closure (closure.id)}
+      <section class="staff-message">
+        <h3>{closure.business_name}</h3>
+        {#if closure.status === 'closed'}
+          <p class="staff-note">Restaurant closed.</p>
+        {:else}
+          <p class="staff-note">The owner requested closure. Store billing is separate.</p>
+          <form method="POST" action={`?request=${encodeURIComponent(data.detail.id)}&/close_business`} class="staff-toolbar">
+            <input type="hidden" name="review_revision" value={data.detail.review_revision} />
+            <input type="hidden" name="closure_id" value={closure.id} />
+            <label><input type="checkbox" name="records_ready" value="yes" required /> Support helped the employer obtain required records.</label>
+            <label>Type CLOSE<input name="confirm" autocomplete="off" pattern="CLOSE" required /></label>
+            <button type="submit">Close Restaurant</button>
+          </form>
+        {/if}
+      </section>
+    {/each}
+    {#if data.detail.lifecycle.closures.after || data.detail.lifecycle.closures.next}
+      <nav aria-label="Closure pages">
+        {#if data.detail.lifecycle.closures.after}<a href={`?request=${encodeURIComponent(data.detail.id)}`}>First Page</a>{/if}
+        {#if data.detail.lifecycle.closures.next}<a href={`?request=${encodeURIComponent(data.detail.id)}&closure_after=${encodeURIComponent(data.detail.lifecycle.closures.next)}`}>Next Page</a>{/if}
+      </nav>
+    {/if}
     {#if data.detail.lifecycle.plan.canFulfill}
       <p class="staff-note">Removes the global login and personal app data. Restaurant employment, business and audit records are retained.</p>
       <form method="POST" action={`?request=${encodeURIComponent(data.detail.id)}&/fulfill`} class="staff-toolbar">

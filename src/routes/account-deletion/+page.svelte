@@ -4,7 +4,7 @@
   import type { PageData } from './$types';
   export let data: PageData;
   export let form: { error?: string; success?: boolean; email?: string; workspaceName?: string;
-    requestId?: string; verificationSent?: boolean; verified?: boolean } | null | undefined;
+    requestId?: string; verificationSent?: boolean; verified?: boolean; closureRequested?: boolean; closureWithdrawn?: boolean } | null | undefined;
   let requestScope = 'user';
 </script>
 
@@ -42,6 +42,51 @@
           <p>This request is unavailable for the signed-in account.</p>
         {:else if data.verification.verified || form?.verified}
           <p>Identity verified. Your request is awaiting review.</p>
+          {#if data.verification.scope === 'user' && !data.verification.fulfilled && (data.verification.closureBusinesses.items.length || data.verification.closureBusinesses.after)}
+            <h3>Restaurants You Own</h3>
+            {#each data.verification.closureBusinesses.items as restaurant (restaurant.id)}
+              <section class="legal-section">
+                <h4>{restaurant.name}</h4>
+                {#if restaurant.closure_status === 'closed'}
+                  <p>Closed.</p>
+                {:else if restaurant.closure_status === 'requested'}
+                  <p>Closure requested. Support will help you obtain records before closure.</p>
+                  <form method="POST" class="request-form" use:enhance>
+                    <input type="hidden" name="intent" value="withdraw_business_closure" />
+                    <input type="hidden" name="request_id" value={data.verification.id} />
+                    <input type="hidden" name="closure_id" value={restaurant.closure_id} />
+                    <button type="submit">Withdraw Closure Request</button>
+                  </form>
+                {:else if restaurant.other_owner}
+                  <p>Transfer ownership to keep this restaurant open.</p>
+                  <a href="/ownership-transfer">Transfer Ownership</a>
+                {:else}
+                  <details>
+                    <summary>Request Restaurant Closure</summary>
+                    <p>Support will help you obtain records first. Restaurant access will end; cancel store billing separately.</p>
+                    <form method="POST" class="request-form" use:enhance>
+                      <input type="hidden" name="intent" value="request_business_closure" />
+                      <input type="hidden" name="request_id" value={data.verification.id} />
+                      <input type="hidden" name="business_id" value={restaurant.id} />
+                      <input type="hidden" name="business_name" value={restaurant.name} />
+                      <label><input type="checkbox" name="understand" value="yes" required /> I understand restaurant access will end.</label>
+                      <label>Current Password<input type="password" name="password" autocomplete="current-password" required /></label>
+                      <label>Type CLOSE<input name="confirm" autocomplete="off" pattern="CLOSE" required /></label>
+                      <button type="submit">Request Closure</button>
+                    </form>
+                  </details>
+                {/if}
+              </section>
+            {/each}
+            {#if data.verification.closureBusinesses.after || data.verification.closureBusinesses.next}
+              <nav aria-label="Restaurant pages">
+                {#if data.verification.closureBusinesses.after}<a href={`/account-deletion?request=${encodeURIComponent(data.verification.id)}`}>First Page</a>{/if}
+                {#if data.verification.closureBusinesses.next}<a href={`/account-deletion?request=${encodeURIComponent(data.verification.id)}&closure_after=${encodeURIComponent(data.verification.closureBusinesses.next)}`}>Next Page</a>{/if}
+              </nav>
+            {/if}
+          {/if}
+          {#if form?.closureRequested}<p role="status">Closure requested.</p>{/if}
+          {#if form?.closureWithdrawn}<p role="status">Closure request withdrawn.</p>{/if}
         {:else}
           {#if data.verification.businessName}<h3>{data.verification.businessName}</h3>{/if}
           <p>{data.verification.scope === 'workspace' ? 'Restaurant deletion requires a separate retention review.' : 'Account deletion removes your login across all restaurants. Required employer records are retained.'}</p>
@@ -137,7 +182,7 @@
 				other tenant data where deletion is legally and operationally allowed.
 			</p>
 			<p>It does not delete shared accounts or records belonging to other restaurants.</p>
-			<p>Deleting a user account removes that login across all restaurants. A minimal retired reference remains where needed to keep retained restaurant records connected; it cannot be used to sign in or reactivated. Restaurant owners must <a href="/ownership-transfer">transfer ownership</a> before deleting their account.</p>
+			<p>Deleting a user account removes that login across all restaurants. A minimal retired reference remains where needed to keep retained restaurant records connected; it cannot be used to sign in or reactivated. Owners can <a href="/ownership-transfer">transfer ownership</a> or request closure when no one will take over.</p>
 		</div>
 
 		<div class="legal-section">

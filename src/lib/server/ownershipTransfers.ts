@@ -101,6 +101,15 @@ export async function acceptOwnershipTransfer(locals: App.Locals, request: Reque
       WHERE business_id = ? AND user_id = ? AND ${guard}`).bind(now, row.business_id, row.to_user_id, receipt),
     db.prepare(`UPDATE business_users SET role = 'manager', permission_template = 'general_manager', position_id = NULL, updated_at = ?
       WHERE business_id = ? AND user_id = ? AND ${guard}`).bind(now, row.business_id, row.from_user_id, receipt),
+    db.prepare(`INSERT INTO account_audit_logs(id, business_id, actor_user_id, target_user_id, action, metadata_json, created_at)
+      SELECT ?, c.business_id, ?, c.owner_user_id, 'account_business_closure_withdrawn',
+        json_object('requestId', c.request_id, 'closureId', c.id, 'reason', 'ownership_transfer'), ?
+      FROM account_business_closures c WHERE c.business_id = ? AND c.owner_user_id = ?
+        AND c.status = 'requested' AND ${guard}`)
+      .bind(crypto.randomUUID(), actor.userId, now, row.business_id, row.from_user_id, receipt),
+    db.prepare(`UPDATE account_business_closures SET status = 'withdrawn', updated_at = ?
+      WHERE business_id = ? AND owner_user_id = ? AND status = 'requested' AND ${guard}`)
+      .bind(now, row.business_id, row.from_user_id, receipt),
     db.prepare(`UPDATE business_ownership_transfers SET status = 'accepted', token_hash = NULL,
       accepted_at = ?, revision = revision + 1 WHERE id = ? AND ${guard}`).bind(now, id, receipt),
     // Other outstanding offers from this former owner cannot subsequently restore or transfer ownership.

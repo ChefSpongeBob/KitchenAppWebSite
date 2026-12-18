@@ -1,6 +1,7 @@
 import { fail, isHttpError, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import { lifecycleActor, deletionState, sendDeletionVerification, confirmDeletionRequest } from '#lib/server/accountLifecycle.ts';
+import { lifecycleActor, deletionState, sendDeletionVerification, confirmDeletionRequest,
+  listOwnedClosureBusinesses, requestAccountBusinessClosure, withdrawAccountBusinessClosure } from '#lib/server/accountLifecycle.ts';
 import { dev } from '$app/env';
 import { checkRateLimit, getRequestIpAddress, hashedAuditValue } from '#lib/server/security.ts';
 import { normalizeFormText } from '#lib/server/inputSanitizer.ts';
@@ -25,10 +26,13 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
   const rawCode = url.searchParams.get('code');
   const business = row.requested_business_id ? await actor.db.prepare('SELECT name FROM businesses WHERE id = ?')
     .bind(row.requested_business_id).first<{ name: string }>() : null;
+  const verified = Boolean(row.verified_user_id === actor.userId && row.identity_verified_at && row.identity_verified_at > Math.floor(Date.now()/1000)-86400);
+  const closureBusinesses = verified && row.request_scope === 'user' && !row.fulfilled_at
+    ? await listOwnedClosureBusinesses(actor.db, row.id, actor.userId, url.searchParams.get('closure_after'))
+    : { items: [], after: null, next: null };
   return { account: { email: actor.email }, loginPath, hasRequest, ownedBusinesses: [], code: rawCode && /^[a-f0-9]{64}$/.test(rawCode) ? rawCode : null,
-    verification: { id: row.id, scope: row.request_scope,
-      businessName: business?.name ?? null,
-      verified: Boolean(row.identity_verified_at && row.identity_verified_at > Math.floor(Date.now()/1000)-86400), fulfilled: Boolean(row.fulfilled_at) } };
+    verification: { id: row.id, scope: row.request_scope, businessName: business?.name ?? null,
+      verified, fulfilled: Boolean(row.fulfilled_at), closureBusinesses } };
 };
 
 export const actions: Actions = {
@@ -48,6 +52,14 @@ export const actions: Actions = {
       if (intent === 'confirm') {
         await confirmDeletionRequest(locals, request, formData);
         return { verified: true };
+      }
+      if (intent === 'request_business_closure') {
+        await requestAccountBusinessClosure(locals, request, formData);
+        return { closureRequested: true };
+      }
+      if (intent === 'withdraw_business_closure') {
+        await withdrawAccountBusinessClosure(locals, formData);
+        return { closureWithdrawn: true };
       }
       if (intent !== null && intent !== 'request_deletion') return fail(400, { error: 'Choose a request action.' });
 			email = normalizeFormText(formData, 'email', { maxLength: 180 }).toLowerCase();

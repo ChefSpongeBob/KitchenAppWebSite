@@ -108,7 +108,8 @@
 		"test:staff-dashboard": "node ./scripts/staff-dashboard-check.mjs",
 		"test:staff-support": "node ./scripts/staff-support-check.mjs",
 		"test:dependency-security": "node ./scripts/dependency-security-check.mjs",
-		"test:account-lifecycle": "node ./scripts/account-lifecycle-behavior-check.mjs && node ./scripts/account-lifecycle-runtime-check.mjs && node ./scripts/record-holds-check.mjs"
+		"test:account-closure": "node ./scripts/account-closure-migration-check.mjs && node ./scripts/account-closure-behavior-check.mjs && node ./scripts/account-closure-runtime-check.mjs",
+		"test:account-lifecycle": "node ./scripts/account-lifecycle-behavior-check.mjs && node ./scripts/account-lifecycle-runtime-check.mjs && node ./scripts/record-holds-check.mjs && npm run test:account-closure"
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-cloudflare": "8.0.2",

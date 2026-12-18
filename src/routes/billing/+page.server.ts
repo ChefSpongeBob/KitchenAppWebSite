@@ -237,12 +237,13 @@ export const actions: Actions = {
 				throw redirect(303, '/billing?store=queued');
 			}
 
-			await convertBusinessToPaid(locals.DB, {
+			const converted = await convertBusinessToPaid(locals.DB, {
 				businessId: locals.businessId,
 				ownerUserId: locals.userId,
 				planTier,
 				addOnTempMonitoring
 			});
+			if (!converted) return fail(409, { error: 'This restaurant cannot be reactivated.' });
 			logOperationalEvent({
 				level: 'info',
 				event: 'billing_conversion_completed',

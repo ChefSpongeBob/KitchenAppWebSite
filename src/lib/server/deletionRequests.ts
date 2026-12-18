@@ -2,7 +2,7 @@ import { error } from '@sveltejs/kit';
 import { DELETION_REVIEW_STATUSES, type DeletionReviewStatus } from '#lib/deletionRequests.ts';
 import { requirePlatformStaff, requireStaffStepUp, STAFF_CHANGE_AUTHORITY_SQL,
   STAFF_SESSION_SECONDS, STAFF_STEP_UP_SECONDS } from '#lib/server/platformStaff.ts';
-import { deletionState, deletionPlan } from '#lib/server/accountLifecycle.ts';
+import { deletionState, deletionPlan, listAccountClosures } from '#lib/server/accountLifecycle.ts';
 
 type ReviewRow = { id: string; email: string; workspace_name: string | null; request_scope: string;
   status: string; created_at: number; updated_at: number; review_revision: number };
@@ -50,7 +50,7 @@ export async function listDeletionRequests(locals: App.Locals, url: URL) {
     next: result.results.length > 20 ? btoa(JSON.stringify([last.created_at, last.id])) : null };
 }
 
-export async function loadDeletionRequest(locals: App.Locals, id: string) {
+export async function loadDeletionRequest(locals: App.Locals, id: string, after: string | null = null) {
   await requirePlatformStaff(locals, ['owner']);
   requestId(id);
   const auditId = crypto.randomUUID(), now = Math.floor(Date.now() / 1000);
@@ -74,7 +74,9 @@ export async function loadDeletionRequest(locals: App.Locals, id: string) {
     .bind(state.requested_business_id).first<{ name: string }>() : null;
   return { ...record, lifecycle: { verifiedAt: state.identity_verified_at, fulfilledAt: state.fulfilled_at,
     requestedBusinessName: requestedBusiness?.name ?? null,
-    noticeStatus: state.notice_status, plan: await deletionPlan(locals.DB, state) } };
+    noticeStatus: state.notice_status, plan: await deletionPlan(locals.DB, state),
+    closures: state.verified_user_id ? await listAccountClosures(locals.DB, id, state.verified_user_id, after)
+      : { items: [], after: null, next: null } } };
 }
 
 export async function reviewDeletionRequest(locals: App.Locals, id: string, input: FormData) {
@@ -92,7 +94,11 @@ export async function reviewDeletionRequest(locals: App.Locals, id: string, inpu
     locals.DB.prepare(`INSERT INTO platform_staff_audit (id, actor_user_id, action, business_id, reason, created_at)
       SELECT ?, ?, 'deletion_request_reviewed', requester_business_id, ?, ? FROM account_deletion_requests
       WHERE id = ? AND changes() = 1`)
-      .bind(auditId, locals.userId!, `Request ${id}; status ${status}`, now, id)
+      .bind(auditId, locals.userId!, `Request ${id}; status ${status}`, now, id),
+    locals.DB.prepare(`UPDATE account_business_closures SET status = 'withdrawn', updated_at = ?
+      WHERE request_id = ? AND status = 'requested' AND ? = 'closed'
+        AND EXISTS (SELECT 1 FROM platform_staff_audit WHERE id = ?)`)
+      .bind(now, id, status, auditId)
   ]);
   if (result[0].meta.changes !== 1) error(409, 'This request or your access changed. Refresh before saving.');
 }
