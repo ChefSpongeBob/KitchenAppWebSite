@@ -21,6 +21,7 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
   import {setListItemCompletion} from './src/lib/server/history.ts';
   import {GET as readWhiteboard,POST as whiteboard} from './src/routes/api/whiteboard/+server.ts';
   import {GET as getDocumentMedia} from './src/routes/api/documents/media/[...key]/+server.ts';
+  import {deleteUnreferencedDocumentMedia,retryDocumentMediaCleanup} from './src/lib/server/documentMediaCleanup.ts';
   let ready=false;const removed=[];
   export default {async fetch(request,env) {
     const db=env.DB;
@@ -79,6 +80,17 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
       const listed=await env.MEDIA.list();
       return Response.json({keys:listed.objects.map(item=>item.key),
         contents:listed.objects.length ? await (await env.MEDIA.get(listed.objects[0].key)).text() : null});
+    }
+    if(body.operation==='media-retry-runtime') {
+      const key='businesses/a/documents/retry-runtime.pdf',now=Math.floor(Date.now()/1000);
+      await env.MEDIA.put(key,'isolated retry fixture');
+      let failed=false;
+      try { await deleteUnreferencedDocumentMedia(db,{MEDIA_BUCKET:{async delete(){throw new Error('isolated R2 failure');}}},
+        'a','/api/documents/media/'+key); } catch { failed=true; }
+      const queued=await db.prepare('SELECT attempt_count FROM document_media_cleanup_retries WHERE business_id=? AND object_key=?').bind('a',key).first();
+      const result=await retryDocumentMediaCleanup(db,env.MEDIA,now+301);
+      const remaining=await db.prepare('SELECT COUNT(*) n FROM document_media_cleanup_retries WHERE business_id=? AND object_key=?').bind('a',key).first();
+      return Response.json({failed,queued:queued?.attempt_count??null,removed:result.removed,objectPresent:!!(await env.MEDIA.head(key)),remaining:remaining.n});
     }
     if(body.operation==='inspect')return Response.json({
       sections:(await db.prepare('SELECT id,domain FROM list_sections ORDER BY id').all()).results,
@@ -296,6 +308,8 @@ try{
   assert.equal((await action('upload-document',{...file,bytes:pdfFixture()})).success,true);
   const media=await action('inspect-media');
   assert.equal(media.keys.length,1);assert.equal(media.contents,pdfFixture());
+  assert.deepEqual(await action('media-retry-runtime'),{failed:true,queued:1,removed:1,objectPresent:false,remaining:0});
+  console.log('PASS actual Workers/D1/R2: failed document cleanup persists a tenant retry and deletes only after a fresh check');
   console.log('PASS actual Workers/D1/R2: valid document bytes persist; malformed uploads and lost put responses leave no object');
   console.log('PASS actual Workers/D1 content: first-item/category/completion/vote atomicity, replay guards, tenant moderation and assignment denials; no network or production data');
 }finally{await runtime.dispose();}

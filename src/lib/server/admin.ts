@@ -74,7 +74,9 @@ import {
 } from '#lib/server/itemAttachments.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
 import { workspaceExpiryAllowed } from '#lib/server/recordHolds.ts';
-import { DOCUMENT_MEDIA_APP_ORIGINS, documentMediaReferenceSql } from '#lib/server/documentMediaReferences.ts';
+import { documentMediaReferenceSql } from '#lib/server/documentMediaReferences.ts';
+import { documentMediaKeyFromUrl, deleteUnreferencedDocumentMedia } from '#lib/server/documentMediaCleanup.ts';
+export { deleteUnreferencedDocumentMedia } from '#lib/server/documentMediaCleanup.ts';
 import { normalizeFormText, normalizePlainTextInput } from '#lib/server/inputSanitizer.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { isCalendarDate } from '#lib/timeZones.ts';
@@ -453,55 +455,6 @@ function listSlugFromTitle(value: string) {
 
 function normalizeCategoryName(value: string) {
   return value.trim().replace(/\s+/g, ' ');
-}
-
-function documentMediaKeyFromUrl(fileUrl: string) {
-  const prefix = '/api/documents/media/';
-  if (!fileUrl.startsWith(prefix)) {
-    const url = new URL(fileUrl);
-    if (!DOCUMENT_MEDIA_APP_ORIGINS.some(origin => origin === url.origin)) return null;
-    fileUrl = url.pathname;
-    if (!fileUrl.startsWith(prefix)) return null;
-  }
-  const encoded = fileUrl.slice(prefix.length).trim();
-  if (!encoded) return null;
-  return encoded
-    .split('/')
-    .map((part) => decodeURIComponent(part))
-    .join('/');
-}
-
-export async function deleteUnreferencedDocumentMedia(db: D1, locals: App.Locals, businessId: string, fileUrl: string | string[]) {
-  if (!locals.MEDIA_BUCKET) return;
-  const candidates = new Map<string, string>();
-  for (const url of typeof fileUrl === 'string' ? [fileUrl] : fileUrl) {
-    try {
-      const key = documentMediaKeyFromUrl(url);
-      if (key?.startsWith(`businesses/${businessId}/documents/`) || key?.startsWith(`businesses/${businessId}/employee-onboarding/`) ||
-        key?.startsWith(`businesses/${businessId}/branding/`)) {
-        const canonicalUrl = `/api/documents/media/${key.split('/').map(encodeURIComponent).join('/')}`;
-        candidates.set(canonicalUrl, key);
-      }
-    } catch { /* Malformed legacy URLs do not authorize object deletion. */ }
-  }
-  const urls = Array.from(candidates.keys());
-  // R2 supports at most 1,000 keys per delete; reference checks use one JSON binding per chunk.
-  for (let offset = 0; offset < urls.length; offset += 1000) {
-    const unreferenced = await db.prepare(`
-      SELECT value AS url FROM json_each(?2) candidate
-      WHERE NOT EXISTS (SELECT 1 FROM documents WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
-        AND NOT EXISTS (SELECT 1 FROM businesses WHERE id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'sidebar_logo_url')})
-        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_template_items WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'source_file_url')})
-        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_items WHERE business_id = ?1 AND (${documentMediaReferenceSql('candidate.value')} OR ${documentMediaReferenceSql('candidate.value', 'source_file_url')}))
-        AND NOT EXISTS (SELECT 1 FROM employee_compliance_documents WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
-        AND NOT EXISTS (SELECT 1 FROM employee_i9_verifications WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value', 'completed_i9_file_url')})
-        AND NOT EXISTS (SELECT 1 FROM employee_i9_document_copies WHERE business_id = ?1 AND ${documentMediaReferenceSql('candidate.value')})
-        AND NOT EXISTS (SELECT 1 FROM employee_onboarding_revisions WHERE business_id = ?1
-          AND (${documentMediaReferenceSql('candidate.value')} OR ${documentMediaReferenceSql('candidate.value', 'source_file_url')}))
-    `).bind(businessId, JSON.stringify(urls.slice(offset, offset + 1000))).all<{ url: string }>();
-    const keys = (unreferenced.results ?? []).map(row => candidates.get(row.url)!);
-    if (keys.length) await locals.MEDIA_BUCKET.delete(keys.length === 1 ? keys[0] : keys);
-  }
 }
 
 type DocumentWriteSnapshot = {
@@ -2924,7 +2877,7 @@ async function saveEmployeeOnboardingTemplateItem(request: Request, locals: App.
     outcome = 'unavailable';
     logOperationalError({ event: 'hr_file_write_failed', businessId, metadata: { phase: 'upload', action: 'template' } });
   }
-  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' ? existing?.source_file_url ?? '' : staged);
+  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' ? existing?.source_file_url ?? '' : staged, outcome !== 'saved');
   if (outcome === 'changed') return fail(409, { error: 'This packet form or your access changed. Refresh before saving again.' });
   if (outcome !== 'saved') return fail(503, { error: 'The packet form could not be saved. Please try again.' });
   return { success: true, message: editing ? 'Onboarding item saved.' : 'Onboarding item added.' };
@@ -4986,7 +4939,7 @@ export async function createDocument(request: Request, locals: App.Locals) {
       .bind(crypto.randomUUID(), businessId, category, now)
     ]);
     if (!results[0].meta.changes) {
-      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
         .catch(() => console.warn('Document upload cleanup unavailable.'));
       if (directMediaKey) {
         const duplicate = await db.prepare('SELECT 1 AS found FROM documents WHERE business_id = ? AND slug = ?')
@@ -4996,7 +4949,7 @@ export async function createDocument(request: Request, locals: App.Locals) {
       return fail(400, { error: 'A document or menu with this name already exists.' });
     }
   } catch (error) {
-    if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+    if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
       .catch(() => console.warn('Document upload cleanup unavailable.'));
     throw error;
   }
@@ -5084,12 +5037,12 @@ export async function updateDocument(request: Request, locals: App.Locals) {
       .bind(crypto.randomUUID(), businessId, category, Math.floor(Date.now() / 1000))
     ]);
     if (!results[0].meta.changes) {
-      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
         .catch(() => console.warn('Document upload cleanup unavailable.'));
       return fail(409, { error: 'This document changed or its records are on hold. Refresh and try again.' });
     }
   } catch (error) {
-    if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+    if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
       .catch(() => console.warn('Document upload cleanup unavailable.'));
     throw error;
   }
@@ -6344,9 +6297,9 @@ export async function sendEmployeeOnboardingPackage(
   };
 }
 
-async function cleanUpOnboardingMedia(db: D1, locals: App.Locals, businessId: string, fileUrl: string | string[]) {
+async function cleanUpOnboardingMedia(db: D1, locals: App.Locals, businessId: string, fileUrl: string | string[], staged = false) {
   try {
-    await deleteUnreferencedDocumentMedia(db, locals, businessId, fileUrl);
+    await deleteUnreferencedDocumentMedia(db, locals, businessId, fileUrl, { staged });
   } catch {
     // An R2 cleanup outage must not undo, or misreport, a committed HR record.
     logOperationalError({ event: 'onboarding_media_cleanup_failed', businessId, metadata: { phase: 'cleanup' } });
@@ -6506,7 +6459,7 @@ export async function submitEmployeeOnboardingItem(request: Request, locals: App
     outcome = 'unavailable';
     logOperationalError({ event: 'onboarding_item_save_failed', businessId, metadata: { phase: 'save' } });
   }
-  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' && staged.length ? item.file_url : staged);
+  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' && staged.length ? item.file_url : staged, outcome !== 'saved');
   if (outcome === 'changed') return fail(409, { error: 'This onboarding packet or your access changed. Refresh before submitting again.' });
   if (outcome !== 'saved') return fail(503, { error: 'The onboarding item could not be saved. Please try again.' });
   return { success: true, message: 'Onboarding item submitted.' };
@@ -6675,7 +6628,7 @@ export async function uploadCompletedI9(request: Request, locals: App.Locals, us
   } catch {
     logOperationalError({ event: 'hr_file_write_failed', businessId, metadata: { phase: 'upload', action: 'direct_i9' } });
   }
-  if (outcome !== 'saved') await cleanUpOnboardingMedia(db, locals, businessId, staged);
+  if (outcome !== 'saved') await cleanUpOnboardingMedia(db, locals, businessId, staged, true);
   if (outcome === 'changed') return fail(409, { error: 'The employee or your access changed. Refresh before uploading.' });
   if (outcome !== 'saved') return fail(503, { error: 'The I-9 could not be saved. Please try again.' });
   return { success: true, message: 'Completed I-9 saved.' };
@@ -6789,7 +6742,7 @@ export async function verifyEmployeeI9(request: Request, locals: App.Locals) {
     outcome = 'unavailable';
     logOperationalError({ event: 'hr_file_write_failed', businessId, metadata: { phase: 'upload', action: 'i9' } });
   }
-  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' ? packet.completed_i9_file_url ?? '' : staged);
+  await cleanUpOnboardingMedia(db, locals, businessId, outcome === 'saved' ? packet.completed_i9_file_url ?? '' : staged, outcome !== 'saved');
   if (outcome === 'changed') return fail(409, { error: 'This onboarding packet, policy or your access changed. Refresh before verifying.' });
   if (outcome !== 'saved') return fail(503, { error: 'I-9 verification could not be saved. Please try again.' });
   return { success: true, message: 'Physical I-9 verification recorded.' };

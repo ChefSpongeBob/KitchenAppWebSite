@@ -4,6 +4,12 @@ Updated: 2026-12-16 (original schema reference through 0120; focused migration 0
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
 
+## Migration 0123 Document Media Cleanup Retry Supplement
+
+- `document_media_cleanup_retries` holds only a tenant ID, private R2 object key, enqueue/due times, attempt count and generation. It is keyed by `(business_id, object_key)` and has a due-time index. The key is operationally sensitive and is not shown to restaurant users or written to logs.
+- `src/lib/server/documentMediaCleanup.ts` records only failed or hold-deferred document/HR/branding cleanup candidates, then rechecks current tenant references and workspace holds before a bounded retry. The existing scheduled dispatcher uses its current D1 and private R2 bindings; it does not list or sweep the bucket. No existing R2 object or restaurant row is changed by the migration.
+- This supplement does not update the older through-0120 aggregate counts below or imply that D1 and R2 deletions are atomic. The private completion checklist tracks release and controlled acceptance.
+
 ## Migration 0121 I-9 Evidence Supplement
 
 - Migration 0121 adds nullable TEXT columns `employee_sensitive_record_audit.i9_evidence_json` and `employee_compliance_documents.i9_upload_audit_id`. It adds no table or foreign-key constraint.
@@ -895,6 +901,22 @@ These may be migration-only, webhook-only, future feature tables, or referenced 
   - `src/lib/server/admin.ts` [delete, insert, select, update]
   - `src/lib/server/itemAttachments.ts` [select]
   - `src/lib/server/tenant.ts` [reference]
+
+### document_media_cleanup_retries
+
+**Columns**
+  - `business_id` TEXT (NOT NULL, PK part; references `businesses`)
+  - `object_key` TEXT (NOT NULL, PK part; scoped to this business)
+  - `queued_at` INTEGER (NOT NULL)
+  - `next_attempt_at` INTEGER (NOT NULL)
+  - `attempt_count` INTEGER (NOT NULL, DEFAULT 0)
+  - `generation` INTEGER (NOT NULL, DEFAULT 1)
+
+**Code Usage**
+  - `src/lib/server/documentMediaCleanup.ts` [insert, select, update, delete]
+  - `workers/operational-email-dispatcher/index.js` [scheduled retry]
+  - `src/lib/server/tenant.ts` [tenant classification]
+  - `scripts/document-media-cleanup-retry-check.mjs` [isolated failure/recovery]
 
 ### employee_certifications
 

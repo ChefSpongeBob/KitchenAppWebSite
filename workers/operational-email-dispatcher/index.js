@@ -1,6 +1,7 @@
 import { cleanupPlatformDiagnostics } from '../../src/lib/server/platformDiagnostics.ts';
 import { cleanupChecklistHistory } from '../../src/lib/server/checklistHistory.ts';
 import { cleanupTemperatureArchives } from '../../src/lib/server/temperatureArchive.ts';
+import { retryDocumentMediaCleanup } from '../../src/lib/server/documentMediaCleanup.ts';
 
 function processorUrl(baseUrl) {
   return `${String(baseUrl || 'https://criminiops.com').replace(/\/+$/, '')}/api/internal/operational-events/process`;
@@ -112,6 +113,9 @@ export default {
       jobs.push(dispatchTemperatureAlerts(env));
     }
     if (scheduledMinute % 60 === 0 && env.DB) {
+      if (env.DOC_MEDIA) jobs.push(retryDocumentMediaCleanup(env.DB, env.DOC_MEDIA)
+        .then(summary => console.log('Document media cleanup retry complete.', summary))
+        .catch(() => console.warn('Document media cleanup retry unavailable.')));
       if (env.DOC_MEDIA) jobs.push(cleanupTemperatureArchives(env.DOC_MEDIA, env.DB)
         .catch(() => console.warn('Temperature archive cleanup unavailable.')));
       jobs.push(cleanupChecklistHistory(env.DB)

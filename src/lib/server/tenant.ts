@@ -11,6 +11,7 @@ const TENANT_TABLES = [
   'todo_completion_log',
   'recipes',
   'documents',
+  'document_media_cleanup_retries',
   'vendor_resources',
   'whiteboard_posts',
   'whiteboard_review',

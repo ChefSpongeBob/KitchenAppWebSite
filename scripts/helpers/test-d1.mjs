@@ -36,6 +36,7 @@ export function createTestD1(source) {
       sqlite.exec(readFileSync('migrations/0120_verified_account_lifecycle.sql', 'utf8'));
       sqlite.exec(readFileSync('migrations/0121_i9_upload_evidence.sql', 'utf8'));
       sqlite.exec(readFileSync('migrations/0122_account_business_closures.sql', 'utf8'));
+      sqlite.exec(readFileSync('migrations/0123_document_media_cleanup_retry.sql', 'utf8'));
       sqlite.exec('COMMIT');
     } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   }

@@ -174,12 +174,12 @@ export const actions: Actions = {
         .bind(businessName, logoUrl, Math.floor(Date.now() / 1000), businessId, existing.name, previousLogoUrl)
         .run();
       if (!result.meta.changes) {
-        if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+        if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
           .catch(() => console.warn('Brand logo cleanup unavailable.'));
         return fail(409, { error: 'Branding changed. Refresh and try again.' });
       }
     } catch {
-      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl)
+      if (uploadedUrl) await deleteUnreferencedDocumentMedia(db, locals, businessId, uploadedUrl, { staged: true })
         .catch(() => console.warn('Brand logo cleanup unavailable.'));
       return fail(503, { error: 'Branding could not be saved. Please try again.' });
     }
