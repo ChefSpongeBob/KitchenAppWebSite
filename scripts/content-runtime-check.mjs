@@ -14,7 +14,9 @@ const { build } = runtimeTools('esbuild');
 const { Miniflare } = runtimeTools('miniflare');
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), sourcefile: 'content-runtime-fixture.ts', contents: `
-  import {createListSection,createRecipe,updateRecipe,createDocument,deleteDocument,deleteCreatorCategory,approveWhiteboard,createTodo} from './src/lib/server/admin.ts';
+  import {createListSection,createRecipe,updateRecipe,createDocument,deleteDocument,deleteCreatorCategory,approveWhiteboard,createTodo,saveAnnouncement,saveEmployeeSpotlight} from './src/lib/server/admin.ts';
+  import {loadHomepageAnnouncement} from './src/lib/server/announcements.ts';
+  import {loadEmployeeSpotlight} from './src/lib/server/employeeSpotlight.ts';
   import {actions as branding} from './src/routes/admin/app-editor/+page.server.ts';
   import {setListItemCompletion} from './src/lib/server/history.ts';
   import {POST as whiteboard} from './src/routes/api/whiteboard/+server.ts';
@@ -98,6 +100,35 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
     if(body.operation==='clear'){await db.exec('DROP TRIGGER fixture_failure');return Response.json({ok:true});}
     const locals={DB:db,env,businessId:'a',userId:'a',userRole:'admin',businessRole:'owner',businessPermissionTemplate:'owner',
       MEDIA_BUCKET:{async head(key){return env.MEDIA.head(key);},async delete(keys){removed.push(...(Array.isArray(keys)?keys:[keys]));return env.MEDIA.delete(keys);}}};
+    if(body.operation==='tenant-boundary') {
+      const now=Math.floor(Date.now()/1000);
+      for(const [table,columns,values] of [
+        ['announcements','id,business_id,content,updated_at',['a:homepage','b','Private B announcement',now]],
+        ['announcements','id,business_id,content,updated_at',['b:homepage','b','Current B announcement',now]],
+        ['employee_spotlight','id,business_id,employee_name,shoutout,updated_at',['a:homepage','b','Private B employee','Private B',now]],
+        ['employee_spotlight','id,business_id,employee_name,shoutout,updated_at',['b:homepage','b','Current B employee','Current B',now]]
+      ]) await db.prepare('INSERT INTO '+table+' ('+columns+') VALUES ('+values.map(()=>'?').join(',')+')').bind(...values).run();
+      const before={announcementA:(await loadHomepageAnnouncement(db,'a')).content,
+        announcementB:(await loadHomepageAnnouncement(db,'b')).content,
+        spotlightA:(await loadEmployeeSpotlight(db,'a')).employeeName,
+        spotlightB:(await loadEmployeeSpotlight(db,'b')).employeeName};
+      const blockedAnnouncement=await saveAnnouncement(new Request('https://fixture.example.invalid/admin/announcements',{
+        method:'POST',body:new URLSearchParams({content:'Unsafe A'})}),locals);
+      const blockedSpotlight=await saveEmployeeSpotlight(new Request('https://fixture.example.invalid/admin',{
+        method:'POST',body:new URLSearchParams({employee_name:'Unsafe A',shoutout:'Unsafe A'})}),locals);
+      const after={announcementOwner:(await db.prepare("SELECT business_id FROM announcements WHERE id='a:homepage'").first()).business_id,
+        spotlightOwner:(await db.prepare("SELECT business_id FROM employee_spotlight WHERE id='a:homepage'").first()).business_id,
+        history:(await db.prepare('SELECT COUNT(*) n FROM announcement_history').first()).n};
+      await db.prepare("DELETE FROM announcements WHERE id='a:homepage'").run();
+      await db.prepare("DELETE FROM employee_spotlight WHERE id='a:homepage'").run();
+      const normalAnnouncement=await saveAnnouncement(new Request('https://fixture.example.invalid/admin/announcements',{
+        method:'POST',body:new URLSearchParams({content:'Current A announcement'})}),locals);
+      const normalSpotlight=await saveEmployeeSpotlight(new Request('https://fixture.example.invalid/admin',{
+        method:'POST',body:new URLSearchParams({employee_name:'Current A employee',shoutout:'Current A'})}),locals);
+      return Response.json({before,blockedAnnouncement:blockedAnnouncement.status,blockedSpotlight:blockedSpotlight.status,after,
+        normalAnnouncement:normalAnnouncement.success,normalSpotlight:normalSpotlight.success,
+        finalA:(await loadHomepageAnnouncement(db,'a')).content,finalB:(await loadHomepageAnnouncement(db,'b')).content});
+    }
     if(body.operation==='open-shared') {
       const key='businesses/a/documents/shared.pdf';
       return getDocumentMedia({params:{key},locals:{...locals,env:{...env,DOC_MEDIA:env.MEDIA}},request:new Request('https://criminiops.com/api/documents/media/'+key)});
@@ -148,6 +179,12 @@ const dispatch=(operation,fields={},failure)=>runtime.dispatchFetch('https://fix
 const action=async(...args)=>{const response=await dispatch(...args);assert.equal(response.status,200);return response.json();};
 const inspect=()=>action('inspect');
 try{
+  assert.deepEqual(await action('tenant-boundary'),{
+    before:{announcementA:'',announcementB:'Current B announcement',spotlightA:'',spotlightB:'Current B employee'},
+    blockedAnnouncement:409,blockedSpotlight:409,after:{announcementOwner:'b',spotlightOwner:'b',history:0},
+    normalAnnouncement:true,normalSpotlight:true,finalA:'Current A announcement',finalB:'Current B announcement'
+  });
+  console.log('PASS actual Workers/D1 announcement and spotlight reads/writes reject mismatched tenant ownership without losing normal saves');
   assert.equal((await dispatch('first',{domain:'inventory',title:'Stock',first_item:'Rice'},'first')).status,500);
   assert.equal((await inspect()).sections.length,2);await action('clear');
   assert.equal((await action('first',{domain:'inventory',title:'Stock',first_item:'Rice'})).success,true);

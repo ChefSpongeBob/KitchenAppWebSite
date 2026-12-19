@@ -29,16 +29,16 @@ for (const file of [
   assertNotIncludes(file, 'singleActiveBusinessId', `${file} does not guess tenant context`);
 }
 
-assertIncludes(
+assertNotIncludes(
   'src/lib/server/announcements.ts',
   'WHERE business_id = ? OR id = ?',
-  'announcements prefer business-scoped reads'
+  'announcements never fall back to an ID outside the selected restaurant'
 );
 
-assertIncludes(
+assertNotIncludes(
   'src/lib/server/employeeSpotlight.ts',
   'WHERE business_id = ? OR id = ?',
-  'employee spotlight prefers business-scoped reads'
+  'employee spotlight never falls back to an ID outside the selected restaurant'
 );
 
 console.log('\nTenant isolation check passed.');

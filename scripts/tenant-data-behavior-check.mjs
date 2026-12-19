@@ -40,6 +40,31 @@ try {
       insert('documents', { id, business_id: business, slug: `doc-${index}`, title: `Document ${business}`, section: 'docs', category: `Category ${index}`, content: 'Body omitted from library payload', created_at: now, updated_at: now });
     }
   }
+  const admin = load('src/lib/server/admin.ts');
+  const announcements = load('src/lib/server/announcements.ts');
+  const spotlight = load('src/lib/server/employeeSpotlight.ts');
+  const ownerA = { DB: db, businessId: 'a', userId: 'a-0', userRole: 'admin', businessRole: 'owner', businessPermissionTemplate: 'owner' };
+  insert('announcements', { id: 'a:homepage', business_id: 'b', content: 'Private B announcement', updated_at: now });
+  insert('announcements', { id: 'b:homepage', business_id: 'b', content: 'Current B announcement', updated_at: now });
+  insert('employee_spotlight', { id: 'a:homepage', business_id: 'b', employee_name: 'Private B employee', shoutout: 'Private B', updated_at: now });
+  insert('employee_spotlight', { id: 'b:homepage', business_id: 'b', employee_name: 'Current B employee', shoutout: 'Current B', updated_at: now });
+  assert.equal((await announcements.loadHomepageAnnouncement(db, 'a')).content, '');
+  assert.equal((await spotlight.loadEmployeeSpotlight(db, 'a')).employeeName, '');
+  assert.equal((await announcements.loadHomepageAnnouncement(db, 'b')).content, 'Current B announcement');
+  assert.equal((await spotlight.loadEmployeeSpotlight(db, 'b')).employeeName, 'Current B employee');
+  assert.equal((await admin.saveAnnouncement(formRequest({ content: 'Unsafe A' }, '/admin/announcements'), ownerA)).status, 409);
+  assert.equal((await admin.saveEmployeeSpotlight(formRequest({ employee_name: 'Unsafe A', shoutout: 'Unsafe A' }, '/admin'), ownerA)).status, 409);
+  assert.equal(sqlite.prepare("SELECT business_id FROM announcements WHERE id='a:homepage'").get().business_id, 'b');
+  assert.equal(sqlite.prepare("SELECT business_id FROM employee_spotlight WHERE id='a:homepage'").get().business_id, 'b');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM announcement_history').get().n, 0);
+  sqlite.exec("DELETE FROM announcements WHERE id='a:homepage'; DELETE FROM employee_spotlight WHERE id='a:homepage'");
+  assert.equal((await admin.saveAnnouncement(formRequest({ content: 'Current A announcement' }, '/admin/announcements'), ownerA)).success, true);
+  assert.equal((await admin.saveEmployeeSpotlight(formRequest({ employee_name: 'Current A employee', shoutout: 'Current A' }, '/admin'), ownerA)).success, true);
+  assert.equal((await announcements.loadHomepageAnnouncement(db, 'a')).content, 'Current A announcement');
+  assert.equal((await spotlight.loadEmployeeSpotlight(db, 'a')).employeeName, 'Current A employee');
+  assert.equal((await announcements.loadHomepageAnnouncement(db, 'b')).content, 'Current B announcement');
+  assert.equal((await spotlight.loadEmployeeSpotlight(db, 'b')).employeeName, 'Current B employee');
+  console.log('PASS announcement and spotlight reads/writes cannot cross restaurants through mismatched record IDs');
   const schedules = load('src/lib/server/schedules.ts');
   const before = test.queryCount;
   assert.equal((await schedules.loadScheduleDepartmentApprovalsByUser(db, ids('a'), 'a')).size, 120);
@@ -58,7 +83,6 @@ try {
   const documents = await load('src/routes/docs/+page.server.ts').load({ locals: { DB: db, businessId: 'a' } });
   assert.equal(documents.docs.length, 120);
   assert.ok(documents.docs.every(doc => doc.title === 'Document a' && !('content' in doc)));
-  const admin = load('src/lib/server/admin.ts');
   assert.equal((await admin.loadAdminUsers(db, 'a')).length, 120);
   insert('list_items', { id: 'mismatched-list-child', business_id: 'b', section_id: 'list-a', content: 'PRIVATE B', created_at: now, updated_at: now });
   insert('checklist_items', { id: 'mismatched-check-child', business_id: 'b', section_id: 'check-a', content: 'PRIVATE B', created_at: now, updated_at: now });

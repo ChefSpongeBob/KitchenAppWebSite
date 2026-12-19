@@ -8,8 +8,8 @@ export type EmployeeSpotlight = {
 
 let employeeSpotlightSchemaEnsured = false;
 
-function employeeSpotlightId(businessId?: string | null) {
-  return businessId ? `${businessId}:homepage` : 'homepage';
+function employeeSpotlightId(businessId: string) {
+  return `${businessId}:homepage`;
 }
 
 async function ensureOptionalColumn(
@@ -58,34 +58,23 @@ export async function ensureEmployeeSpotlightSchema(db: App.RuntimeEnv['DB']) {
   employeeSpotlightSchemaEnsured = true;
 }
 
-export async function loadEmployeeSpotlight(db: App.RuntimeEnv['DB'], businessId?: string | null) {
+export async function loadEmployeeSpotlight(db: App.RuntimeEnv['DB'], businessId: string) {
+  if (!businessId) throw new Error('Business ID required for employee spotlight.');
   await ensureEmployeeSpotlightSchema(db);
 
   const id = employeeSpotlightId(businessId);
-  const row = businessId
-    ? await db
-        .prepare(
-          `
-          SELECT employee_name, shoutout, updated_at
-          FROM employee_spotlight
-          WHERE business_id = ? OR id = ?
-          ORDER BY CASE WHEN business_id = ? THEN 0 ELSE 1 END
-          LIMIT 1
-          `
-        )
-        .bind(businessId, id, businessId)
-        .first<{ employee_name: string; shoutout: string; updated_at: number }>()
-    : await db
-        .prepare(
-          `
-          SELECT employee_name, shoutout, updated_at
-          FROM employee_spotlight
-          WHERE id = ?
-          LIMIT 1
-          `
-        )
-        .bind(id)
-        .first<{ employee_name: string; shoutout: string; updated_at: number }>();
+  const row = await db
+    .prepare(
+      `
+      SELECT employee_name, shoutout, updated_at
+      FROM employee_spotlight
+      WHERE business_id = ?
+      ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC
+      LIMIT 1
+      `
+    )
+    .bind(businessId, id)
+    .first<{ employee_name: string; shoutout: string; updated_at: number }>();
 
   return {
     employeeName: row?.employee_name ?? '',
@@ -94,6 +83,6 @@ export async function loadEmployeeSpotlight(db: App.RuntimeEnv['DB'], businessId
   } satisfies EmployeeSpotlight;
 }
 
-export function getEmployeeSpotlightId(businessId?: string | null) {
+export function getEmployeeSpotlightId(businessId: string) {
   return employeeSpotlightId(businessId);
 }

@@ -20,8 +20,8 @@ const ANNOUNCEMENT_HISTORY_CLEANUP_INTERVAL_SECONDS = 60 * 60 * 24;
 let announcementsSchemaEnsured = false;
 const lastHistoryCleanupAtByBusiness = new Map<string, number>();
 
-function homepageAnnouncementId(businessId?: string | null) {
-  return businessId ? `${businessId}:homepage` : 'homepage';
+function homepageAnnouncementId(businessId: string) {
+  return `${businessId}:homepage`;
 }
 
 async function ensureOptionalColumn(
@@ -181,34 +181,23 @@ export async function deleteAnnouncementHistoryEntry(
     .run();
 }
 
-export async function loadHomepageAnnouncement(db: App.RuntimeEnv['DB'], businessId?: string | null) {
+export async function loadHomepageAnnouncement(db: App.RuntimeEnv['DB'], businessId: string) {
+  if (!businessId) throw new Error('Business ID required for announcement.');
   await ensureAnnouncementsSchema(db);
 
   const id = homepageAnnouncementId(businessId);
-  const row = businessId
-    ? await db
-        .prepare(
-          `
-          SELECT content, updated_at
-          FROM announcements
-          WHERE business_id = ? OR id = ?
-          ORDER BY CASE WHEN business_id = ? THEN 0 ELSE 1 END
-          LIMIT 1
-          `
-        )
-        .bind(businessId, id, businessId)
-        .first<{ content: string; updated_at: number }>()
-    : await db
-        .prepare(
-          `
-          SELECT content, updated_at
-          FROM announcements
-          WHERE id = ?
-          LIMIT 1
-          `
-        )
-        .bind(id)
-        .first<{ content: string; updated_at: number }>();
+  const row = await db
+    .prepare(
+      `
+      SELECT content, updated_at
+      FROM announcements
+      WHERE business_id = ?
+      ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC
+      LIMIT 1
+      `
+    )
+    .bind(businessId, id)
+    .first<{ content: string; updated_at: number }>();
 
   return {
     content: row?.content ?? '',
@@ -216,7 +205,7 @@ export async function loadHomepageAnnouncement(db: App.RuntimeEnv['DB'], busines
   } satisfies HomepageAnnouncement;
 }
 
-export function getHomepageAnnouncementId(businessId?: string | null) {
+export function getHomepageAnnouncementId(businessId: string) {
   return homepageAnnouncementId(businessId);
 }
 
@@ -241,8 +230,8 @@ export async function saveHomepageAnnouncement(
       ON CONFLICT(id) DO UPDATE SET
         content = excluded.content,
         updated_by = excluded.updated_by,
-        updated_at = excluded.updated_at,
-        business_id = excluded.business_id
+        updated_at = excluded.updated_at
+      WHERE announcements.business_id = excluded.business_id
       `
     )
     .bind(homepageAnnouncementId(businessId), content, userId ?? null, now, businessId)
@@ -254,14 +243,17 @@ export async function saveHomepageAnnouncement(
         .prepare(
           `
           INSERT INTO announcement_history (id, business_id, content, created_by, created_at)
-          VALUES (?, ?, ?, ?, ?)
+          SELECT ?, ?, ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM announcements WHERE id = ? AND business_id = ?)
           `
         )
-        .bind(crypto.randomUUID(), businessId, content, userId ?? null, now)
+        .bind(crypto.randomUUID(), businessId, content, userId ?? null, now, homepageAnnouncementId(businessId), businessId)
     );
   }
 
-  await db.batch(statements);
+  const results = await db.batch(statements);
+  if (!results[0].meta.changes) return false;
   await cleanupAnnouncementHistory(db, businessId, true)
     .catch(() => console.warn('Announcement history cleanup unavailable.'));
+  return true;
 }

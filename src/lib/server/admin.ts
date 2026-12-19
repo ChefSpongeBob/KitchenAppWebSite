@@ -5145,7 +5145,8 @@ export async function saveAnnouncement(request: Request, locals: App.Locals) {
 
   const formData = await request.formData();
   const content = formMultilineString(formData, 'content', 2000);
-  await saveHomepageAnnouncement(db, businessId, locals.userId, content);
+  const saved = await saveHomepageAnnouncement(db, businessId, locals.userId, content);
+  if (!saved) return fail(409, { error: 'This announcement record does not belong to this restaurant.' });
 
   return { success: true };
 }
@@ -5165,7 +5166,7 @@ export async function saveEmployeeSpotlight(request: Request, locals: App.Locals
   const shoutout = formMultilineString(formData, 'shoutout', 500);
   const now = Math.floor(Date.now() / 1000);
 
-  await db
+  const result = await db
     .prepare(
       `
       INSERT INTO employee_spotlight (id, employee_name, shoutout, updated_by, updated_at, business_id)
@@ -5174,12 +5175,13 @@ export async function saveEmployeeSpotlight(request: Request, locals: App.Locals
         employee_name = excluded.employee_name,
         shoutout = excluded.shoutout,
         updated_by = excluded.updated_by,
-        updated_at = excluded.updated_at,
-        business_id = excluded.business_id
+        updated_at = excluded.updated_at
+      WHERE employee_spotlight.business_id = excluded.business_id
       `
     )
     .bind(getEmployeeSpotlightId(businessId), employeeName, shoutout, locals.userId ?? null, now, businessId)
     .run();
+  if (!result.meta.changes) return fail(409, { error: 'This spotlight record does not belong to this restaurant.' });
 
   return { success: true };
 }
