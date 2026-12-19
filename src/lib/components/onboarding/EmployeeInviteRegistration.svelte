@@ -17,10 +17,13 @@
 		userPostalCode: string;
 		emailUpdates: boolean | null;
 		smsUpdates: boolean | null;
+		termsAccepted?: boolean;
 	};
 
 	export let inviteCode: string;
 	export let inviteEmail = '';
+	export let agreementVersion: string;
+	export let termsPreviouslyAccepted = false;
 	export let existingAccount = false;
 	export let form:
 		| {
@@ -96,6 +99,7 @@
 	let postalCode = seeded.userPostalCode || '';
 	let phone = seeded.userPhone || '';
 	let email = seeded.email || inviteEmail || '';
+	let termsAccepted = seeded.termsAccepted === true;
 	let emailConsent: '' | '0' | '1' =
 		typeof seeded.emailUpdates === 'boolean' ? (seeded.emailUpdates ? '1' : '0') : '';
 	let smsConsent: '' | '0' | '1' =
@@ -175,6 +179,11 @@
 			event.preventDefault();
 			return;
 		}
+		if (!termsPreviouslyAccepted && !termsAccepted) {
+			feedback = 'Please agree to the Terms of Service to continue.';
+			event.preventDefault();
+			return;
+		}
 		if (existingAccount) return;
 		if (!password || !confirmPassword) {
 			feedback = 'Enter and confirm your password.';
@@ -241,6 +250,7 @@
 			<form method="POST" on:submit={validateSubmission} use:enhance>
 				{#if existingAccount}<input type="hidden" name="existing_account" value="1" />{/if}
 				<input type="hidden" name="invite_code" value={inviteCode} />
+				<input type="hidden" name="terms_version" value={agreementVersion} />
 				<input type="hidden" name="display_name" value={fullName.trim()} />
 				<input type="hidden" name="real_name" value={fullName.trim()} />
 				<input type="hidden" name="birthday" value={birthday} />
@@ -342,6 +352,9 @@
 								{/if}
 							</div>
 
+							{#if !termsPreviouslyAccepted}
+								<label class="terms-agreement"><input type="checkbox" name="terms_accepted" value="1" bind:checked={termsAccepted} required /><span>I agree to the <a href="/terms" target="_blank" rel="noreferrer">Terms of Service</a>.</span></label>
+							{/if}
 							{#if !existingAccount}<section class="consents" aria-labelledby="contact-permission-title">
 								<div class="consent-heading">
 									<h2 id="contact-permission-title">Notification permission</h2>
@@ -807,6 +820,11 @@
 		letter-spacing: 0;
 		text-transform: none;
 	}
+
+	.terms-agreement { display: flex; align-items: flex-start; gap: 0.55rem; cursor: pointer; }
+	.terms-agreement input { width: 1rem; height: 1rem; min-height: 0; margin: 0.15rem 0 0; accent-color: #111214; }
+	.terms-agreement > span { color: #111214; font-size: 0.82rem; letter-spacing: 0; text-transform: none; }
+	.terms-agreement a { color: inherit; text-underline-offset: 0.16rem; }
 
 	.consent-legal a {
 		color: inherit;

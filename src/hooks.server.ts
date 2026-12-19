@@ -4,6 +4,7 @@ import type { Handle } from '@sveltejs/kit/hooks';
 import { env, waitUntil } from 'cloudflare:workers';
 import { hashSessionToken } from '#lib/server/auth.ts';
 import { workspaceIntentFailure } from '#lib/server/workspaceIntent.ts';
+import { sharedContentTermsFailure } from '#lib/server/sharedContentTerms.ts';
 import { canRoleAccessFeature, isAppFeatureReleased, resolveFeatureKeyForUrl } from '#lib/features/appFeatures.ts';
 import { loadAppFeatureModes } from '#lib/server/appFeatures.ts';
 import { ensureTenantSchema } from '#lib/server/tenant.ts';
@@ -634,6 +635,15 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 			}
 		}
 
+		try {
+			const termsFailure = await sharedContentTermsFailure(db, event.request, event.url, session.found_user_id);
+			if (termsFailure) return applySecurityHeaders(termsFailure);
+		} catch (error) {
+			logOperationalError({ event: 'shared_content_terms_unavailable', request: event.request, route: pathname, error });
+			return applySecurityHeaders(new Response('Terms are temporarily unavailable. Please try again.', {
+				status: 503, headers: { 'cache-control': 'no-store' }
+			}));
+		}
 		return resolveWithNoStore();
 	} catch (error) {
 		if (isRedirect(error)) {

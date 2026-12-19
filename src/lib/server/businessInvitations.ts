@@ -10,6 +10,7 @@ import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.
 import { isCalendarDate } from '#lib/timeZones.ts';
 import { isSensitiveEncryptionConfigured } from '#lib/server/sensitive.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
+import { LIABILITY_AGREEMENT_KEY, LIABILITY_AGREEMENT_VERSION, hasAcceptedCurrentTerms, prepareLegalAgreementAcceptance } from '#lib/server/legal.ts';
 
 type DB = App.RuntimeEnv['DB'];
 type Invitation = {
@@ -63,8 +64,14 @@ export async function acceptExistingAccountInvitation(event: {
     userAddressLine1: normalizeFormText(form, 'user_address_line_1', { maxLength: 120 }),
     userAddressLine2: normalizeFormText(form, 'user_address_line_2', { maxLength: 120 }),
     userCity: normalizeFormText(form, 'user_city', { maxLength: 80 }), userState: normalizeFormText(form, 'user_state', { maxLength: 80 }),
-    userPostalCode: normalizeFormText(form, 'user_postal_code', { maxLength: 24 }), email: user.email_normalized
+    userPostalCode: normalizeFormText(form, 'user_postal_code', { maxLength: 24 }), email: user.email_normalized,
+    termsAccepted: String(form.get('terms_accepted') ?? '') === '1'
   };
+  const submittedTerms = values.termsAccepted && String(form.get('terms_version') ?? '') === LIABILITY_AGREEMENT_VERSION;
+  const previouslyAccepted = await hasAcceptedCurrentTerms(db, locals.userId);
+  if (!previouslyAccepted && !submittedTerms) {
+    return fail(400, { error: values.termsAccepted ? 'Please refresh and agree to the current Terms of Service.' : 'Please agree to the Terms of Service to continue.', values });
+  }
   if (!values.realName || !isCalendarDate(values.birthday) || !values.userPhone || !values.userAddressLine1 || !values.userCity || !values.userState || !values.userPostalCode) {
     return fail(400, { error: 'Complete your information to join this restaurant.', values });
   }
@@ -100,11 +107,15 @@ export async function acceptExistingAccountInvitation(event: {
       AND b.status IN ('active', 'trialing', 'past_due', 'pending_payment')
       AND (i.position_id IS NULL OR EXISTS (SELECT 1 FROM business_positions p WHERE p.id = i.position_id AND p.business_id = i.business_id AND p.is_active = 1 AND p.account_type = ?))
       AND NOT EXISTS (SELECT 1 FROM business_users m WHERE m.business_id = i.business_id AND m.user_id = u.id)
+      AND (? = 1 OR EXISTS (SELECT 1 FROM business_users bu JOIN legal_agreements a
+        ON a.business_id = bu.business_id AND a.user_id = bu.user_id
+        WHERE bu.user_id = u.id AND a.agreement_key = ? AND a.agreement_version = ?))
       AND (${packet?.condition ?? '1 = 1'})`)
     .bind(auditId, await hashedAuditValue(user.email_normalized), await hashedAuditValue(getRequestIpAddress(request)),
       await hashedAuditValue(request.headers.get('user-agent')), JSON.stringify({ inviteId: invite.id }), now, locals.userId, invite.id, code, now,
       invite.role, invite.permission_template, invite.position_id, invite.onboarding_required, invite.employment_type,
-      locals.sessionId, now, normalizeBusinessRole(invite.role), ...(packet?.values ?? [])),
+      locals.sessionId, now, normalizeBusinessRole(invite.role), submittedTerms ? 1 : 0,
+      LIABILITY_AGREEMENT_KEY, LIABILITY_AGREEMENT_VERSION, ...(packet?.values ?? [])),
     db.prepare(`INSERT INTO business_users (business_id, user_id, role, permission_template, position_id, created_at, updated_at)
       SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${guarded}`)
       .bind(invite.business_id, locals.userId, normalizeBusinessRole(invite.role), invite.permission_template, invite.position_id, now, now, auditId),
@@ -116,6 +127,11 @@ export async function acceptExistingAccountInvitation(event: {
       .bind(invite.business_id, locals.userId, values.realName, values.userPhone, values.birthday, values.userAddressLine1,
         values.userAddressLine2, values.userCity, values.userState, values.userPostalCode, now, locals.userId, auditId)
   ];
+  if (submittedTerms) statements.push(prepareLegalAgreementAcceptance(db, {
+    businessId: invite.business_id, userId: locals.userId, agreementKey: LIABILITY_AGREEMENT_KEY,
+    agreementVersion: LIABILITY_AGREEMENT_VERSION, acceptedAt: now, acceptanceSource: 'existing_account_invite',
+    ipAddress: getRequestIpAddress(request), userAgent: request.headers.get('user-agent') ?? ''
+  }, auditId));
   if (!owner || packetRequired) {
     statements.push(db.prepare(`INSERT INTO employee_employment_records (business_id, user_id, employment_status,
       employment_type, job_title, department, primary_schedule_department, hire_date, start_date, pay_type,

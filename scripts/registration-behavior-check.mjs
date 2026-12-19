@@ -3,6 +3,7 @@ import { createTestD1, loadServerModules, formRequest } from './helpers/test-d1.
 import { pdfFile } from './helpers/test-files.mjs';
 
 const now = Math.floor(Date.now() / 1000);
+const agreementVersion = loadServerModules()('src/lib/server/legal.ts').LIABILITY_AGREEMENT_VERSION;
 const email = 'new-account@example.invalid';
 const password = 'Isolated-registration-password7!';
 function fixture({ owner = false, packet = true, inviteOverrides = {}, afterHash } = {}) {
@@ -36,6 +37,7 @@ function fixture({ owner = false, packet = true, inviteOverrides = {}, afterHash
   const fields = { email, confirm_email: email, password, confirm_password: password, display_name: 'Example Person',
     real_name: 'Example Legal Name', birthday: '1990-03-04', user_phone: '2025550101', user_address_line_1: '1 Example Street',
     user_city: 'Example', user_state: 'CO', user_postal_code: '80000', email_updates: '0', sms_updates: '0',
+    terms_accepted: '1', terms_version: agreementVersion, liability_agreement_version: agreementVersion,
     ...(owner ? { business_name: 'New Restaurant', owner_title: 'Owner', legal_name: 'Example Restaurant LLC', contact_email: 'restaurant@example.invalid',
       address_line_1: '2 Business Street', address_city: 'Example', address_state: 'CO', address_country: 'US', address_postal_code: '80000',
       plan_tier: 'medium', purchase_mode: 'buy_now', liability_agreement_accepted: '1', store_billing_preference: 'google_play',
@@ -78,6 +80,16 @@ async function check(label, run, options) {
   finally { test.close(); }
 }
 
+await check('invited signup requires explicit acceptance of the current Terms and writes nothing otherwise', async t => {
+  for (const values of [{ terms_accepted: '' }, { terms_version: 'old-version' }]) {
+    const result = await t.act({ ...t.fields, ...values }); assert.equal(result.status, 400); t.unchanged();
+  }
+});
+await check('purchaser cannot accept a missing or outdated Terms version', async t => {
+  for (const version of ['', 'old-version']) {
+    const result = await t.act({ ...t.fields, liability_agreement_version: version }); assert.equal(result.status, 400); t.unchanged();
+  }
+}, { owner: true });
 await check('late invited packet failure leaves no account or consumed invitation, and the same email can retry', async t => {
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_sensitive_record_vault BEGIN SELECT RAISE(ABORT,'isolated late packet failure'); END");
   const result = await t.act(); t.unchanged(); assert.equal(result.status, 503);
@@ -127,6 +139,9 @@ await check('new invited identity has its own credentials, tenant profile, encry
   assert.equal((await t.auth.verifyPassword(password, user.password_hash, t.env)).valid, true);
   assert.equal((await t.auth.verifyPassword(password + 'wrong', user.password_hash, t.env)).valid, false);
   assert.equal(t.sqlite.prepare('SELECT role FROM business_users WHERE user_id=?').get(user.id).role, 'staff');
+  const agreement = t.sqlite.prepare('SELECT business_id,agreement_version,acceptance_source FROM legal_agreements WHERE user_id=?').get(user.id);
+  assert.equal(agreement.business_id, 'a'); assert.equal(agreement.agreement_version, agreementVersion);
+  assert.equal(agreement.acceptance_source, 'invite_registration');
   const profile = t.sqlite.prepare('SELECT * FROM employee_profiles WHERE user_id=?').get(user.id);
   assert.equal(profile.business_id, 'a'); assert.equal(profile.real_name, t.fields.real_name); assert.equal(profile.phone, t.fields.user_phone);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM business_users WHERE business_id='b' AND user_id=?").get(user.id).n, 0);

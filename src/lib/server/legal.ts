@@ -3,7 +3,15 @@ import { dev } from '$app/env';
 type D1 = App.RuntimeEnv['DB'];
 
 export const LIABILITY_AGREEMENT_KEY = 'terms_of_service';
-export const LIABILITY_AGREEMENT_VERSION = '2026-11-26';
+export const LIABILITY_AGREEMENT_VERSION = '2026-12-18';
+
+export async function hasAcceptedCurrentTerms(db: D1, userId: string) {
+	const row = await db.prepare(`SELECT 1 AS accepted FROM business_users bu
+		JOIN legal_agreements a ON a.business_id = bu.business_id AND a.user_id = bu.user_id
+		WHERE bu.user_id = ? AND a.agreement_key = ? AND a.agreement_version = ? LIMIT 1`)
+		.bind(userId, LIABILITY_AGREEMENT_KEY, LIABILITY_AGREEMENT_VERSION).first<{ accepted: number }>();
+	return Boolean(row);
+}
 let legalAgreementSchemaEnsured = false;
 
 export async function ensureLegalAgreementSchema(db: D1) {

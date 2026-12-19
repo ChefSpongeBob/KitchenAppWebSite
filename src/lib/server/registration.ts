@@ -102,6 +102,9 @@ export async function prepareNewAccountRegistration(db: DB, options: {
       invitation?.permission_template || (invitation ? normalizeBusinessRole(invitation.role) : 'owner'),
       invitation?.position_id ?? null, now, now, auditId));
   if (invitation) {
+    statements.push(prepareLegalAgreementAcceptance(db, { businessId, userId, agreementKey: LIABILITY_AGREEMENT_KEY,
+      agreementVersion: LIABILITY_AGREEMENT_VERSION, acceptedAt: now, acceptanceSource: 'invite_registration',
+      ipAddress: getRequestIpAddress(request), userAgent: request.headers.get('user-agent') ?? '' }, auditId));
     statements.push(db.prepare(`UPDATE business_invites SET used_at = ?, used_by_user_id = ?
       WHERE id = ? AND business_id = ? AND ${guard}`).bind(now, userId, invitation.id, businessId, auditId));
   }

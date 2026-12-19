@@ -3,6 +3,7 @@
   import Layout from '#lib/components/ui/Layout.svelte';
   import PageHeader from '#lib/components/ui/PageHeader.svelte';
   import { pushToast } from '#lib/client/toasts.ts';
+  import { requestSharedContentAgreement } from '#lib/client/sharedContentTerms.ts';
 
   type Idea = { id: string; text: string; votes: number };
   type Offset = { x: number; y: number; r: number };
@@ -11,6 +12,7 @@
   let ideas: Idea[] = [];
 
   let newIdea = '';
+  let awaitingAgreement = false;
   let offsets: Record<string, Offset> = {};
   let motions: Record<string, Motion> = {};
 
@@ -78,7 +80,11 @@
 
   async function addIdea() {
     const text = newIdea.trim();
-    if (!text) return;
+    if (!text || awaitingAgreement) return;
+    awaitingAgreement = true;
+    const allowed = await requestSharedContentAgreement();
+    awaitingAgreement = false;
+    if (!allowed) return;
     const res = await fetch('/api/whiteboard', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

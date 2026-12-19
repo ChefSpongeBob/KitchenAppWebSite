@@ -14,7 +14,7 @@
 	<section class="legal-page">
 		<p class="eyebrow">Crimini</p>
 		<h1>Terms of Service</h1>
-		<p class="updated">Effective November 26, 2026</p>
+		<p class="updated">Effective December 18, 2026</p>
 
 		<div class="legal-section">
 			<h2>Agreement And Eligibility</h2>
@@ -96,6 +96,7 @@
 				Users may not access another business without authorization; bypass billing, permissions, or
 				security controls; probe or disrupt the service; upload malicious or unlawful content;
 				misuse personal data; impersonate another person; or use Crimini in violation of law.
+				Do not post content that threatens, harasses, or abuses others.
 				Automated access is allowed only through interfaces expressly provided by Crimini.
 			</p>
 		</div>

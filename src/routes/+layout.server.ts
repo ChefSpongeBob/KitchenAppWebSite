@@ -5,6 +5,7 @@ import {
 	type AppFeatureModes
 } from '#lib/features/appFeatures.ts';
 import { loadUserBusinessMemberships } from '#lib/server/business.ts';
+import { hasAcceptedCurrentTerms, LIABILITY_AGREEMENT_VERSION } from '#lib/server/legal.ts';
 
 export const load: LayoutServerLoad = async ({ locals }) => {
 	const featureModes: AppFeatureModes = locals.featureModes ?? defaultAppFeatureModes;
@@ -51,9 +52,15 @@ export const load: LayoutServerLoad = async ({ locals }) => {
 				.catch(() => null)
 		: null;
 
+	const sharedContentTermsAccepted = locals.DB && locals.businessId
+		? await hasAcceptedCurrentTerms(locals.DB, locals.userId).catch(() => false)
+		: false;
+
 	return {
 		user: {
 			id: locals.userId,
+			sharedContentTermsAccepted,
+			sharedContentTermsVersion: LIABILITY_AGREEMENT_VERSION,
 			role: locals.userRole,
 			businessId: locals.businessId ?? null,
 			businessName: locals.businessName ?? null,

@@ -43,6 +43,8 @@
 	<EmployeeInviteRegistration
 		inviteCode={data.inviteCode}
 		inviteEmail={data.inviteEmail ?? ''}
+		agreementVersion={data.agreementVersion}
+		termsPreviouslyAccepted={data.termsPreviouslyAccepted}
 		existingAccount={data.canAcceptInvite}
 		{form}
 	/>

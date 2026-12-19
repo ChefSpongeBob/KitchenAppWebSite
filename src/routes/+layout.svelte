@@ -24,6 +24,7 @@
   import { resolveBusinessCapabilityForPath } from "#lib/auth/routeCapabilities.ts";
   import { canViewManagerNavigationItem, managerNavigationGroups, type ManagerNavigationItem } from "#lib/navigation/managerNavigation.ts";
   import ToastStack from "#lib/components/ui/ToastStack.svelte";
+  import SharedContentTerms from "#lib/components/ui/SharedContentTerms.svelte";
   import { nativeServerUrl } from "#lib/client/nativeServerUrl.ts";
   import { nativeRestaurantSwitch } from "#lib/client/restaurantSwitch.ts";
   import { installWorkspaceIntent } from "#lib/client/workspaceIntent.ts";
@@ -59,6 +60,8 @@
     user:
       | {
           id: string;
+          sharedContentTermsAccepted?: boolean;
+          sharedContentTermsVersion?: string;
           role: string;
           businessId?: string | null;
           businessName?: string | null;
@@ -695,6 +698,8 @@
     </div>
   {/if}
   <ToastStack />
+  <SharedContentTerms userId={data.user?.id} businessId={data.user?.businessId}
+    version={data.user?.sharedContentTermsVersion} previouslyAccepted={data.user?.sharedContentTermsAccepted ?? false} />
   <main class="app-content" class:marketing-content={isMarketingRoute} class:onboarding-content={isOnboardingRoute}>
     <slot />
   </main>

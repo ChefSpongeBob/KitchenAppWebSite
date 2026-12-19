@@ -17,7 +17,8 @@ import {
 } from '#lib/server/admin.ts';
 import {
 	LIABILITY_AGREEMENT_VERSION,
-	ensureLegalAgreementSchema
+	ensureLegalAgreementSchema,
+	hasAcceptedCurrentTerms
 } from '#lib/server/legal.ts';
 import {
 	getBusinessTrialAccess,
@@ -87,6 +88,7 @@ type RegisterFormValues = {
 	purchaseMode: 'trial' | 'buy_now';
 	storeBillingPreference: 'both' | 'google_play' | 'app_store';
 	liabilityAgreementAccepted: boolean;
+	termsAccepted?: boolean;
 	menuTitle: string;
 	scheduleSetup: string;
 };
@@ -375,6 +377,8 @@ export const actions: Actions = {
 			const liabilityAgreementVersion = String(formData.get('liability_agreement_version') || '')
 				.trim()
 				.slice(0, 32);
+			const termsAccepted = String(formData.get('terms_accepted') || '0') === '1';
+			const termsVersion = String(formData.get('terms_version') || '').trim().slice(0, 32);
 			const menuTitle = toOptionalString(formData, 'menu_title', 180);
 			const scheduleSetupRaw = String(formData.get('schedule_setup') ?? '').trim();
 			const scheduleSetup = parseRegistrationScheduleSetup(scheduleSetupRaw);
@@ -422,6 +426,7 @@ export const actions: Actions = {
 				purchaseMode,
 				storeBillingPreference: safeStoreBillingPreference,
 				liabilityAgreementAccepted,
+				termsAccepted,
 				menuTitle,
 				scheduleSetup: scheduleSetupRaw
 			};
@@ -465,6 +470,12 @@ export const actions: Actions = {
 			if (contactEmail && !looksLikeEmail(contactEmail)) {
 				return registerFailure(400, 'Enter a valid business contact email.', 'business', submittedValues);
 			}
+			if (inviteCode && !termsAccepted) {
+				return registerFailure(400, 'Please agree to the Terms of Service to continue.', 'security', submittedValues);
+			}
+			if (inviteCode && termsVersion !== LIABILITY_AGREEMENT_VERSION) {
+				return registerFailure(400, 'Please refresh and agree to the current Terms of Service.', 'security', submittedValues);
+			}
 			if (!inviteCode && !liabilityAgreementAccepted) {
 				return registerFailure(400, 'You must accept the Terms and Billing Terms to continue.', 'purchase', submittedValues);
 			}
@@ -477,7 +488,7 @@ export const actions: Actions = {
 			if (!inviteCode && !dev && !isPublicSignupEnabled(locals.env) && !isOwnerSignupAllowlisted(locals.env, email)) {
 				return registerFailure(403, 'Public signup is not available right now.', 'security', submittedValues);
 			}
-			if (!inviteCode && liabilityAgreementVersion && liabilityAgreementVersion !== LIABILITY_AGREEMENT_VERSION) {
+			if (!inviteCode && liabilityAgreementVersion !== LIABILITY_AGREEMENT_VERSION) {
 				return registerFailure(400, 'Please refresh and accept the latest Terms and Billing Terms.', 'purchase', submittedValues);
 			}
 			if (
@@ -679,8 +690,8 @@ export const actions: Actions = {
 			registerPhase = 'prepare_registration';
       await ensureUserPreferencesSchema(db);
       await ensureEmployeeProfilesTable(db);
+      await ensureLegalAgreementSchema(db);
       if (!inviteCode) {
-        await ensureLegalAgreementSchema(db);
         await ensureTrialSchema(db);
         await ensureStoreBillingPlaceholderSchema(db);
       }
@@ -829,11 +840,14 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 		const invitation = await loadBusinessInvitation(locals.DB, inviteCode);
 		invitationBusinessName = invitation?.business_name ?? '';
 	}
+	const termsPreviouslyAccepted = Boolean(canAcceptInvite && locals.DB && locals.userId &&
+		await hasAcceptedCurrentTerms(locals.DB, locals.userId));
 	return {
 		inviteCode: inviteCode || null,
 		inviteEmail: inviteEmail || null,
 		existingInviteAccount,
 		canAcceptInvite,
+		termsPreviouslyAccepted,
 		invitationBusinessName,
 		acceptedInvitation,
 		onboardingRequired,

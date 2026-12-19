@@ -1,6 +1,8 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { ensureTenantSchema } from '#lib/server/tenant.ts';
 import { normalizePlainTextInput } from '#lib/server/inputSanitizer.ts';
+import { hasAcceptedCurrentTerms } from '#lib/server/legal.ts';
+import { SHARED_CONTENT_TERMS_MESSAGE } from '#lib/sharedContentTerms.ts';
 
 type WhiteboardRow = {
   id: string;
@@ -144,6 +146,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (action === 'add') {
     if (!locals.userId) {
       return json({ error: 'Login required.' }, { status: 401 });
+    }
+    try {
+      if (!await hasAcceptedCurrentTerms(db, locals.userId)) {
+        return json({ error: SHARED_CONTENT_TERMS_MESSAGE }, { status: 428 });
+      }
+    } catch {
+      return json({ error: 'Terms are temporarily unavailable. Please try again.' }, { status: 503 });
     }
     const content = normalizePlainTextInput(String(payload.content ?? ''), { maxLength: 240 });
     if (!content) return json({ error: 'Missing content' }, { status: 400 });

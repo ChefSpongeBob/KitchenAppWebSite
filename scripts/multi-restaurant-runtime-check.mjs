@@ -15,6 +15,7 @@ const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({
   stdin: { resolveDir: process.cwd(), sourcefile: 'multi-restaurant-runtime.ts', contents: `
     import {acceptExistingAccountInvitation} from './src/lib/server/businessInvitations.ts';
+    import {LIABILITY_AGREEMENT_VERSION} from './src/lib/server/legal.ts';
     import {load as loadRegistration} from './src/routes/register/+page.server.ts';
     export default {async fetch(request, bindings) {
       const db=bindings.DB, now=Math.floor(Date.now()/1000), path=new URL(request.url).pathname;
@@ -41,7 +42,7 @@ const { outputFiles } = await build({
       const locals={DB:db,env,userId:'shared',sessionId:'session',businessId:'a',businessRole:'owner'};
       if(path==='/accept') {
         const form=new FormData();
-        for(const [key,value] of Object.entries({invite_code:'RUNTIME-INVITE',real_name:'New B name',birthday:'1990-03-04',user_phone:'2025550102',user_address_line_1:'2 Example Street',user_city:'Example',user_state:'CO',user_postal_code:'80000',business_id:'a',role:'owner'}))form.set(key,value);
+        for(const [key,value] of Object.entries({invite_code:'RUNTIME-INVITE',real_name:'New B name',birthday:'1990-03-04',user_phone:'2025550102',user_address_line_1:'2 Example Street',user_city:'Example',user_state:'CO',user_postal_code:'80000',business_id:'a',role:'owner',terms_accepted:'1',terms_version:LIABILITY_AGREEMENT_VERSION}))form.set(key,value);
         let selected='a';
         try {
           const result=await acceptExistingAccountInvitation({locals,request,url:new URL(request.url),cookies:{set:(name,value)=>selected=value}},form);

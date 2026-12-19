@@ -18,7 +18,7 @@ writeFileSync(resolve(root, 'Fixture.svelte'), `<script>
   import Workspace from '${path('src/routes/workspace/+page.svelte')}';
   const mode=new URLSearchParams(location.search).get('mode')||'existing';
   window.fixtureMode=mode;
-  const data={inviteCode:'EXAMPLE-INVITE',inviteEmail:mode==='unavailable'?null:'shared@example.invalid',existingInviteAccount:mode!=='new',canAcceptInvite:mode==='existing',
+  const data={inviteCode:'EXAMPLE-INVITE',inviteEmail:mode==='unavailable'?null:'shared@example.invalid',existingInviteAccount:mode!=='new',canAcceptInvite:mode==='existing'||mode==='previously-accepted',termsPreviouslyAccepted:mode==='previously-accepted',
     invitationBusinessName:'Restaurant B',acceptedInvitation:mode==='accepted'?{businessId:'b',businessName:'Restaurant B'}:null,agreementVersion:'fixture'};
   </script>{#if mode==='chooser'}<Workspace data={{businesses:[{businessId:'a',businessName:'Restaurant A'},{businessId:'b',businessName:'Restaurant B'}]}}/>{:else}<Register {data} form={null}/>{/if}`);
 const server = await createServer({ root, configFile: false, envDir: root, publicDir: resolve('static'),
@@ -68,11 +68,14 @@ try {
     await poll(() => evaluate('Boolean(document.querySelector("input[type=tel]"))'), 'contact');
     assert.equal(await evaluate('document.querySelectorAll("input[name=password],input[name=confirm_password],.consents").length'), 0);
     await fill('input[type="tel"]', '2025550102');
+    assert.equal(await evaluate('document.querySelector("input[name=terms_accepted]").checked'), false);
+    await evaluate('document.querySelector("input[name=terms_accepted]").click()');
     assert.equal(await evaluate('document.querySelector("button[type=submit]").textContent.trim()'), 'Join restaurant');
     await evaluate('document.querySelector("form").requestSubmit()');
     await poll(() => evaluate('window.submissions.length===1'), 'join submission');
     const submission = await evaluate('window.submissions[0]');
     assert.equal(submission.blocked, false); assert.equal(submission.fields.existing_account, '1');
+    assert.equal(submission.fields.terms_accepted, '1');
     assert.equal(submission.fields.real_name, 'New B name'); assert.equal(submission.fields.user_state, 'CO');
     assert.equal('password' in submission.fields, false);
     assert.equal(await evaluate('document.documentElement.scrollWidth>innerWidth+1'), false);
@@ -87,6 +90,7 @@ try {
   await poll(() => evaluate('Boolean(document.querySelector("input[name=password]"))'), 'new-account password');
   assert.equal(await evaluate('document.querySelectorAll("input[name=password],input[name=confirm_password]").length'), 2);
   assert.equal(await evaluate('document.querySelectorAll(".consents input:checked").length'), 0);
+  assert.equal(await evaluate('document.querySelector("input[name=terms_accepted]").checked'), false);
   assert.equal(await evaluate('document.querySelector("button[type=submit]").textContent.trim()'), 'Create account');
   await navigate('prompt', 'a[href*=invite]');
   assert.equal(await evaluate('document.querySelector("a[href*=invite]").getAttribute("href")'), '/login?invite=EXAMPLE-INVITE');

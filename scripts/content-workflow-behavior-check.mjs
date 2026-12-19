@@ -128,7 +128,10 @@ await check('whiteboard moderation cannot replace another tenant review', async 
   assert.equal(sqlite.prepare("SELECT status FROM whiteboard_review WHERE post_id='idea-b'").get().status, 'pending');
   assert.equal((await admin.rejectWhiteboard(request({ id: 'idea-b' }), locals)).status, 404);
 });
-await check('whiteboard posts and moderation records are one transaction', async ({ load, locals, sqlite }) => {
+await check('whiteboard posts and moderation records are one transaction', async ({ load, locals, sqlite, insert, now }) => {
+  const agreementVersion = load('src/lib/server/legal.ts').LIABILITY_AGREEMENT_VERSION;
+  insert('legal_agreements', { id:'accepted-fixture', business_id:'a', user_id:'owner-a', agreement_key:'terms_of_service',
+    agreement_version:agreementVersion, accepted_at:now, acceptance_source:'fixture', created_at:now });
   const api = load('src/routes/api/whiteboard/+server.ts');
   sqlite.exec("CREATE TRIGGER fixture_review BEFORE INSERT ON whiteboard_review BEGIN SELECT RAISE(ABORT,'review rollback'); END");
   await assert.rejects(api.POST({ locals, request: new Request('https://criminiops.com/api/whiteboard', { method: 'POST', body: JSON.stringify({ action: 'add', content: 'New idea' }) }) }), /review rollback/);

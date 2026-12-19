@@ -1,4 +1,6 @@
 import { fail, type Actions } from '@sveltejs/kit';
+import { hasAcceptedCurrentTerms } from '#lib/server/legal.ts';
+import { SHARED_CONTENT_TERMS_MESSAGE } from '#lib/sharedContentTerms.ts';
 import type { PageServerLoad } from './$types';
 import { deleteUnreferencedDocumentMedia, requireAdmin } from '#lib/server/admin.ts';
 import { ensureBusinessSchema } from '#lib/server/business.ts';
@@ -134,6 +136,9 @@ export const actions: Actions = {
 
     const upload = formData.get('sidebar_logo');
     if (upload instanceof File && upload.size > 0) {
+      if (!locals.userId || !await hasAcceptedCurrentTerms(db, locals.userId)) {
+        return fail(428, { error: SHARED_CONTENT_TERMS_MESSAGE });
+      }
       if (upload.size > 5 * 1024 * 1024) {
         return fail(400, { error: 'Logo upload must be 5MB or smaller.' });
       }

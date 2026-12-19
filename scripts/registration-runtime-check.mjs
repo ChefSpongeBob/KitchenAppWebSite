@@ -15,6 +15,7 @@ const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({
   stdin: { resolveDir: process.cwd(), sourcefile: 'registration-runtime.ts', contents: `
     import {actions,load as loadRegistration} from './src/routes/register/+page.server.ts';
+    import {LIABILITY_AGREEMENT_VERSION} from './src/lib/server/legal.ts';
     import {verifyPassword} from './src/lib/server/auth.ts';
     import {loadEmployeeOnboarding} from './src/lib/server/admin.ts';
     import {getBusinessTrialAccess} from './src/lib/server/trial.ts';
@@ -57,6 +58,7 @@ const { outputFiles } = await build({
         const fields={email,confirm_email:email,password:'Isolated-runtime-password7!',confirm_password:'Isolated-runtime-password7!',
           real_name:'Example Legal Name',display_name:'Example Person',birthday:'1990-03-04',user_phone:'2025550101',
           user_address_line_1:'1 Example Street',user_city:'Example',user_state:'CO',user_postal_code:'80000',email_updates:'0',sms_updates:'0',
+          terms_accepted:'1',terms_version:LIABILITY_AGREEMENT_VERSION,liability_agreement_version:LIABILITY_AGREEMENT_VERSION,
           ...(owner?{business_name:'Concurrent Restaurant',owner_title:'Owner',plan_tier:'medium',purchase_mode:'buy_now',liability_agreement_accepted:'1',
             schedule_setup:JSON.stringify([{name:'Dining',roles:['Server']}])}:{invite_code:legacy?'UNSCOPED':'RUNTIME-REGISTRATION'})};
         for(const [key,value] of Object.entries(fields))form.set(key,value);
@@ -126,7 +128,7 @@ try {
   const complete = await request('/inspect');
   assert.equal(complete.businesses.length, 2); assert.equal(new Set(complete.businesses.map(row => row.slug)).size, 2);
   assert.ok(complete.businesses.every(row => row.status === 'pending_payment')); assert.deepEqual(complete.allowApps, [false, false]);
-  assert.equal(complete.counts.legal_agreements, 2); assert.equal(complete.counts.store_billing_placeholders, 2);
+  assert.equal(complete.counts.legal_agreements, 3); assert.equal(complete.counts.store_billing_placeholders, 2);
   assert.equal(complete.counts.employee_onboarding_packages, 1); assert.equal(complete.counts.sessions, 3); assert.equal(complete.objects.length, 3);
   assert.deepEqual(complete.foreignKeys, []);
   console.log('PASS actual Workers/D1/R2: registration rollback/retry, concurrent single-use invites, real password/encrypted-profile persistence, purchaser files/billing/legal, unique concurrent restaurant names and legacy-invite denial');

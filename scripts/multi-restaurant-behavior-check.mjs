@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
 const now = Math.floor(Date.now() / 1000);
+const agreementVersion = loadServerModules()('src/lib/server/legal.ts').LIABILITY_AGREEMENT_VERSION;
 const envValues = { APP_BASE_URL: 'https://criminiops.com', PASSWORD_PEPPER: 'isolated-multi-restaurant-pepper-only-value',
   SENSITIVE_DATA_KEY: btoa('isolated-multi-restaurant-key-only-value'), SENSITIVE_DATA_KEY_VERSION: 'fixture' };
 function fixture(inviteOverrides = {}) {
@@ -37,7 +38,8 @@ function fixture(inviteOverrides = {}) {
   const cookies = new Map([['kitchen_active_business', 'a']]);
   const fields = { existing_account: '1', invite_code: 'EXISTING-INVITE', real_name: 'New B identity', birthday: '1990-03-04', user_phone: '2025550102',
     user_address_line_1: '2 Example Street', user_address_line_2: '', user_city: 'Example', user_state: 'CO', user_postal_code: '80000',
-    email: 'forged@example.invalid', business_id: 'c', role: 'owner', permission_template: 'owner', password: 'must-not-change-password', email_updates: '0', sms_updates: '1' };
+    email: 'forged@example.invalid', business_id: 'c', role: 'owner', permission_template: 'owner', password: 'must-not-change-password', email_updates: '0', sms_updates: '1',
+    terms_accepted: '1', terms_version: agreementVersion };
   function event(overrides = {}, input = fields) {
     return { locals: { ...locals, ...overrides }, request: formRequest(input, '/register?invite=EXISTING-INVITE'),
       url: new URL('https://criminiops.com/register?invite=EXISTING-INVITE'),
@@ -56,6 +58,21 @@ async function check(label, run, overrides) {
   finally { test.close(); }
 }
 
+await check('an existing account must agree once if it has not accepted the current Terms', async t => {
+  for (const fields of [{ terms_accepted: '' }, { terms_version: 'old-version' }]) {
+    const result = await t.accept({}, { ...t.fields, ...fields }); assert.equal(result.status, 400);
+    assert.equal(t.count('legal_agreements'), 0); assert.equal(t.sqlite.prepare("SELECT used_at FROM business_invites WHERE id='invite-b'").get().used_at, null);
+    assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM business_users WHERE business_id='b' AND user_id='shared'").get().n, 0);
+  }
+});
+await check('a current agreement in the first restaurant is reused without asking again in the second', async t => {
+  t.insert('legal_agreements', { id:'prior-terms', business_id:'a', user_id:'shared', agreement_key:'terms_of_service',
+    agreement_version:agreementVersion, accepted_at:now, acceptance_source:'fixture', created_at:now });
+  const registration = t.load('src/routes/register/+page.server.ts'); const state = await registration.load(t.event());
+  assert.equal(state.canAcceptInvite, true); assert.equal(state.termsPreviouslyAccepted, true);
+  await assert.rejects(t.accept({}, { ...t.fields, terms_accepted:'' }), { location:'/register/welcome?onboarding=1' });
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM legal_agreements WHERE user_id='shared'").get().n, 1);
+});
 await check('existing account joins a second paid restaurant with atomic separate profile/packet/role and unchanged credentials, preferences and original HR', async t => {
   const original = JSON.stringify(t.sqlite.prepare("SELECT * FROM employee_profiles WHERE business_id='a'").all());
   const preferences = JSON.stringify(t.sqlite.prepare('SELECT * FROM user_preferences').all());
@@ -64,6 +81,8 @@ await check('existing account joins a second paid restaurant with atomic separat
   assert.equal(t.sqlite.prepare("SELECT password_hash FROM users WHERE id='shared'").get().password_hash, 'unchanged-fixture-hash');
   assert.equal(JSON.stringify(t.sqlite.prepare('SELECT * FROM user_preferences').all()), preferences);
   assert.equal(JSON.stringify(t.sqlite.prepare("SELECT * FROM employee_profiles WHERE business_id='a'").all()), original);
+  const agreement = t.sqlite.prepare("SELECT agreement_version, acceptance_source FROM legal_agreements WHERE business_id='b' AND user_id='shared'").get();
+  assert.equal(agreement.agreement_version, agreementVersion); assert.equal(agreement.acceptance_source, 'existing_account_invite');
   const membership = t.sqlite.prepare("SELECT * FROM business_users WHERE business_id='b' AND user_id='shared'").get();
   assert.equal(membership.role, 'staff'); assert.equal(membership.permission_template, 'staff');
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM business_users WHERE business_id='c'").get().n, 0);
@@ -85,7 +104,7 @@ await check('late packet write failure rolls membership, invite claim, profile, 
   t.sqlite.exec("CREATE TRIGGER fixture_fail_packet BEFORE INSERT ON employee_sensitive_record_vault WHEN NEW.business_id='b' BEGIN SELECT RAISE(ABORT,'PRIVATE employee@example.invalid bank 123456789'); END");
   const result = await t.accept(); assert.equal(result.status, 503); assert.equal(result.data.values.realName, t.fields.real_name);
   assert.equal(t.sqlite.prepare("SELECT used_at FROM business_invites WHERE id='invite-b'").get().used_at, null);
-  for (const table of ['employee_profiles','employee_onboarding_packages','employee_onboarding_items','employee_employment_records','account_audit_logs']) {
+  for (const table of ['employee_profiles','employee_onboarding_packages','employee_onboarding_items','employee_employment_records','account_audit_logs','legal_agreements']) {
     assert.equal(t.sqlite.prepare(`SELECT COUNT(*) n FROM ${table} WHERE business_id='b'`).get().n, 0, table);
   }
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM business_users WHERE business_id='b' AND user_id='shared'").get().n, 0);

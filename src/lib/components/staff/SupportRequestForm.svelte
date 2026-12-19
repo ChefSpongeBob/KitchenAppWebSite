@@ -11,6 +11,7 @@
 }}>
   <input type="hidden" name="submission_id" value={submissionId} />
   {#if businessId}<input type="hidden" name="business_id" value={businessId} />{/if}
+  {#if !businessId}<p class="staff-full-width support-note">Use this form to report a user or content to Crimini Support.</p>{/if}
   <label>Category<select name="category" required>{#each Object.entries(SUPPORT_CATEGORIES) as [value, label]}<option {value}>{label}</option>{/each}</select></label>
   <label>Priority<select name="priority"><option value="normal">Normal</option><option value="urgent">Urgent</option></select></label>
   <label class="staff-full-width">Subject<input name="subject" required maxlength="160" /></label>
