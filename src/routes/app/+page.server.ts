@@ -199,9 +199,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
             `
             SELECT p.id, p.content, p.votes
             FROM whiteboard_posts p
-            LEFT JOIN whiteboard_review r ON r.post_id = p.id
+            LEFT JOIN whiteboard_review r ON r.post_id = p.id AND r.business_id = p.business_id
             WHERE COALESCE(r.status, 'approved') = 'approved'
               AND p.business_id = ?
+              AND NOT EXISTS (SELECT 1 FROM whiteboard_review mismatched
+                WHERE mismatched.post_id = p.id AND mismatched.business_id IS NOT p.business_id)
             ORDER BY p.votes DESC, p.created_at DESC
             LIMIT 3
             `

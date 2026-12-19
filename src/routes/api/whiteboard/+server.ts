@@ -34,6 +34,8 @@ export const GET: RequestHandler = async ({ url, locals }) => {
           LEFT JOIN whiteboard_review r ON r.post_id = p.id AND r.business_id = p.business_id
           WHERE COALESCE(r.status, 'approved') = 'approved'
             AND p.business_id = ?
+            AND NOT EXISTS (SELECT 1 FROM whiteboard_review mismatched
+              WHERE mismatched.post_id = p.id AND mismatched.business_id IS NOT p.business_id)
           ORDER BY p.votes DESC, p.created_at DESC
           LIMIT ?
         `
@@ -72,7 +74,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     if (!id) return json({ error: 'Missing id' }, { status: 400 });
     const post = await db.prepare(`SELECT p.id FROM whiteboard_posts p
       LEFT JOIN whiteboard_review r ON r.post_id = p.id AND r.business_id = p.business_id
-      WHERE p.id = ? AND p.business_id = ? AND COALESCE(r.status, 'approved') = 'approved'`)
+      WHERE p.id = ? AND p.business_id = ? AND COALESCE(r.status, 'approved') = 'approved'
+        AND NOT EXISTS (SELECT 1 FROM whiteboard_review mismatched
+          WHERE mismatched.post_id = p.id AND mismatched.business_id IS NOT p.business_id)`)
       .bind(id, businessId).first();
     if (!post) return json({ error: 'Idea not found.' }, { status: 404 });
 
@@ -111,6 +115,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         SELECT p.id, ?, ?, p.business_id FROM whiteboard_posts p
         LEFT JOIN whiteboard_review r ON r.post_id = p.id AND r.business_id = p.business_id
         WHERE p.id = ? AND p.business_id = ? AND COALESCE(r.status, 'approved') = 'approved'
+          AND NOT EXISTS (SELECT 1 FROM whiteboard_review mismatched
+            WHERE mismatched.post_id = p.id AND mismatched.business_id IS NOT p.business_id)
         ON CONFLICT(post_id, user_id) DO NOTHING
         `
       )

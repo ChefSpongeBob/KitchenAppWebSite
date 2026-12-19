@@ -14,12 +14,12 @@ const { build } = runtimeTools('esbuild');
 const { Miniflare } = runtimeTools('miniflare');
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), sourcefile: 'content-runtime-fixture.ts', contents: `
-  import {createListSection,createRecipe,updateRecipe,createDocument,deleteDocument,deleteCreatorCategory,approveWhiteboard,createTodo,saveAnnouncement,saveEmployeeSpotlight} from './src/lib/server/admin.ts';
+  import {createListSection,createRecipe,updateRecipe,createDocument,deleteDocument,deleteCreatorCategory,approveWhiteboard,createTodo,saveAnnouncement,saveEmployeeSpotlight,loadAdminWhiteboardIdeas,cleanupExpiredRejectedWhiteboardIdeas,deleteWhiteboard} from './src/lib/server/admin.ts';
   import {loadHomepageAnnouncement} from './src/lib/server/announcements.ts';
   import {loadEmployeeSpotlight} from './src/lib/server/employeeSpotlight.ts';
   import {actions as branding} from './src/routes/admin/app-editor/+page.server.ts';
   import {setListItemCompletion} from './src/lib/server/history.ts';
-  import {POST as whiteboard} from './src/routes/api/whiteboard/+server.ts';
+  import {GET as readWhiteboard,POST as whiteboard} from './src/routes/api/whiteboard/+server.ts';
   import {GET as getDocumentMedia} from './src/routes/api/documents/media/[...key]/+server.ts';
   let ready=false;const removed=[];
   export default {async fetch(request,env) {
@@ -129,6 +129,56 @@ const { outputFiles } = await build({ stdin: { resolveDir: process.cwd(), source
         normalAnnouncement:normalAnnouncement.success,normalSpotlight:normalSpotlight.success,
         finalA:(await loadHomepageAnnouncement(db,'a')).content,finalB:(await loadHomepageAnnouncement(db,'b')).content});
     }
+    if(body.operation==='whiteboard-hold') {
+      const now=Math.floor(Date.now()/1000),old=now-8*86400;
+      for(const [id,business,status] of [
+        ['held-old','a','rejected'],['free-old','b','rejected'],
+        ['held-manual','a','approved'],['free-manual','b','approved']
+      ]) {
+        await db.prepare("INSERT INTO whiteboard_posts (id,business_id,content,votes,created_by,created_at,updated_at) VALUES (?,?,?,1,?,?,?)")
+          .bind(id,business,id,business,old,old).run();
+        await db.prepare('INSERT INTO whiteboard_review (post_id,business_id,status,reviewed_at) VALUES (?,?,?,?)')
+          .bind(id,business,status,old).run();
+        await db.prepare('INSERT INTO whiteboard_votes (post_id,business_id,user_id,created_at) VALUES (?,?,?,?)')
+          .bind(id,business,business,old).run();
+      }
+      await db.prepare("INSERT INTO privacy_record_holds (id,scope,business_id,reason_code,created_by,created_at) VALUES ('whiteboard-hold','workspace','a','legal','a',?)").bind(now).run();
+      await cleanupExpiredRejectedWhiteboardIdeas(db,'a');
+      await cleanupExpiredRejectedWhiteboardIdeas(db,'b');
+      const count=async(table,id)=> (await db.prepare('SELECT COUNT(*) n FROM '+table+' WHERE '+(table==='whiteboard_posts'?'id':'post_id')+'=?').bind(id).first()).n;
+      const before={heldPost:await count('whiteboard_posts','held-old'),heldReview:await count('whiteboard_review','held-old'),
+        heldVote:await count('whiteboard_votes','held-old'),freePost:await count('whiteboard_posts','free-old'),
+        freeReview:await count('whiteboard_review','free-old'),freeVote:await count('whiteboard_votes','free-old')};
+      const remove=(business,id)=>deleteWhiteboard(new Request('https://fixture.example.invalid/admin',{
+        method:'POST',body:new URLSearchParams({id})}),{...locals,businessId:business,userId:business});
+      const held=await remove('a','held-manual');
+      const foreign=await remove('b','held-manual');
+      const free=await remove('b','free-manual');
+      const heldManualStill=await count('whiteboard_posts','held-manual');
+      await db.prepare("UPDATE privacy_record_holds SET released_at=? WHERE id='whiteboard-hold'").bind(now).run();
+      const released=await remove('a','held-manual');
+      const releasedOld=await remove('a','held-old');
+      return Response.json({before,held:held.status,foreign:foreign.status,free:free.success,heldManualStill,
+        released:released.success,releasedReview:await count('whiteboard_review','held-manual'),
+        releasedVote:await count('whiteboard_votes','held-manual'),releasedOld:releasedOld.success,
+        releasedOldVote:await count('whiteboard_votes','held-old'),
+        foreignKeys:(await db.prepare('PRAGMA foreign_key_check').all()).results});
+    }
+    if(body.operation==='whiteboard-mismatched-review') {
+      const now=Math.floor(Date.now()/1000);
+      await db.prepare("INSERT INTO whiteboard_posts (id,business_id,content,votes,created_by,created_at,updated_at) VALUES ('mismatched-review','a','Private idea',0,'a',?,?)").bind(now,now).run();
+      await db.prepare("INSERT INTO whiteboard_review (post_id,business_id,status,reviewed_at) VALUES ('mismatched-review','b','pending',?)").bind(now).run();
+      const manager=(await loadAdminWhiteboardIdeas(db,'a')).find(row=>row.id==='mismatched-review');
+      const publicRead=await readWhiteboard({locals,url:new URL('https://fixture.example.invalid/api/whiteboard')});
+      const publicRows=await publicRead.json();
+      const vote=await whiteboard({locals,request:new Request('https://fixture.example.invalid/api/whiteboard',{
+        method:'POST',body:JSON.stringify({action:'upvote',id:'mismatched-review'})})});
+      const votes=(await db.prepare("SELECT COUNT(*) n FROM whiteboard_votes WHERE post_id='mismatched-review'").first()).n;
+      await deleteWhiteboard(new Request('https://fixture.example.invalid/admin',{
+        method:'POST',body:new URLSearchParams({id:'mismatched-review'})}),locals);
+      return Response.json({managerStatus:manager?.status,visible:publicRows.some(row=>row.id==='mismatched-review'),
+        voteStatus:vote.status,votes});
+    }
     if(body.operation==='open-shared') {
       const key='businesses/a/documents/shared.pdf';
       return getDocumentMedia({params:{key},locals:{...locals,env:{...env,DOC_MEDIA:env.MEDIA}},request:new Request('https://criminiops.com/api/documents/media/'+key)});
@@ -185,6 +235,16 @@ try{
     normalAnnouncement:true,normalSpotlight:true,finalA:'Current A announcement',finalB:'Current B announcement'
   });
   console.log('PASS actual Workers/D1 announcement and spotlight reads/writes reject mismatched tenant ownership without losing normal saves');
+  assert.deepEqual(await action('whiteboard-hold'),{
+    before:{heldPost:1,heldReview:1,heldVote:1,freePost:0,freeReview:0,freeVote:0},
+    held:409,foreign:404,free:true,heldManualStill:1,released:true,releasedReview:0,releasedVote:0,
+    releasedOld:true,releasedOldVote:0,foreignKeys:[]
+  });
+  console.log('PASS actual Workers/D1 whiteboard deletion preserves held ideas, reviews and votes; release resumes removal without crossing restaurants');
+  assert.deepEqual(await action('whiteboard-mismatched-review'),{
+    managerStatus:'pending',visible:false,voteStatus:404,votes:0
+  });
+  console.log('PASS actual Workers/D1 malformed review ownership cannot expose or vote on an unapproved idea');
   assert.equal((await dispatch('first',{domain:'inventory',title:'Stock',first_item:'Rice'},'first')).status,500);
   assert.equal((await inspect()).sections.length,2);await action('clear');
   assert.equal((await action('first',{domain:'inventory',title:'Stock',first_item:'Rice'})).success,true);

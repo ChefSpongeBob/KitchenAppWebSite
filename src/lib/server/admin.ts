@@ -3699,26 +3699,31 @@ export async function loadAdminWhiteboardIdeas(db: D1, businessId: string) {
     ? await db
         .prepare(
           `
-          SELECT
-            p.id,
-            p.content,
-            p.votes,
-            COALESCE(r.status, 'approved') AS status,
-            p.created_at,
-            u.display_name AS submitted_name,
-            u.email AS submitted_email
-          FROM whiteboard_posts p
-          LEFT JOIN whiteboard_review r ON r.post_id = p.id
-          LEFT JOIN users u ON u.id = p.created_by
-          WHERE p.business_id = ?
+          WITH ideas AS (
+            SELECT
+              p.id,
+              p.content,
+              p.votes,
+              CASE WHEN EXISTS (SELECT 1 FROM whiteboard_review mismatched
+                WHERE mismatched.post_id = p.id AND mismatched.business_id IS NOT p.business_id)
+                THEN 'pending' ELSE COALESCE(r.status, 'approved') END AS status,
+              p.created_at,
+              u.display_name AS submitted_name,
+              u.email AS submitted_email
+            FROM whiteboard_posts p
+            LEFT JOIN whiteboard_review r ON r.post_id = p.id AND r.business_id = p.business_id
+            LEFT JOIN users u ON u.id = p.created_by
+            WHERE p.business_id = ?
+          )
+          SELECT * FROM ideas
           ORDER BY
-            CASE COALESCE(r.status, 'approved')
+            CASE status
               WHEN 'pending' THEN 0
               WHEN 'approved' THEN 1
               ELSE 2
             END ASC,
-            p.votes DESC,
-            p.created_at DESC
+            votes DESC,
+            created_at DESC
           `
         )
         .bind(businessId)

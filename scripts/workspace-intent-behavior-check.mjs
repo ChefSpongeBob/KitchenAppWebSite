@@ -63,6 +63,27 @@ try {
   });
   assert.equal((await submit({ expected: 'b' })).resolved, true);
   assert.equal((await submit({ query: 'b' })).resolved, true);
+  const deniedRoute = async (path, label) => {
+    const outcome = await submit({ path, method: 'GET' }).then(value => ({ value }), error => ({ error }));
+    assert.equal(outcome.value?.resolved, false, `${label}: ${path} reached the route; status=${outcome.value?.response.status}, role=${outcome.value?.event.locals.businessRole}, capabilities=${outcome.value?.event.locals.businessCapabilities}`);
+    assert.equal(outcome.error?.status ?? outcome.value?.response.status, 303, `${label}: ${path} should redirect`);
+    assert.equal(outcome.error?.location ?? outcome.value?.response.headers.get('location'), '/app', `${label}: ${path} redirect target`);
+  };
+  sqlite.exec("UPDATE business_users SET role='staff', permission_template='staff' WHERE business_id='b' AND user_id='shared'");
+  for (const path of ['/admin/users', '/admin/users/another-employee', '/admin/onboarding', '/reports/lists.csv', '/billing']) {
+    await deniedRoute(path, 'Staff in restaurant b must not inherit owner authority from restaurant a');
+  }
+  assert.equal((await submit({ path: '/app', method: 'GET' })).resolved, true);
+  sqlite.exec("UPDATE business_users SET role='external', permission_template='hr_consultant' WHERE business_id='b' AND user_id='shared'");
+  for (const path of ['/admin/users', '/admin/onboarding', '/reports/lists.csv']) {
+    assert.equal((await submit({ path, method: 'GET' })).resolved, true,
+      `HR consultant must retain approved access in restaurant b: ${path}`);
+  }
+  for (const path of ['/admin/creator', '/admin/feature-matrix', '/billing']) {
+    await deniedRoute(path, 'HR consultant in restaurant b must not inherit owner authority from restaurant a');
+  }
+  sqlite.exec("UPDATE business_users SET role='owner', permission_template='owner' WHERE business_id='b' AND user_id='shared'");
+  console.log('PASS actual two-restaurant route guard: staff and HR consultant access follows the selected membership, not owner authority in another restaurant');
   assert.equal((await submit({ path: '/app/__data.json', method: 'GET', expected: 'a' })).response.status, 409);
   assert.equal((await submit({ path: '/app', method: 'GET' })).resolved, true, 'A fresh document reload selects the current restaurant');
   sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a'");
