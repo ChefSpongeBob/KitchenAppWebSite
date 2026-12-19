@@ -268,6 +268,7 @@ async function checkBrandingStorage() {
     const load = loadServerModules();
     const admin = load('src/lib/server/admin.ts');
     const editor = load('src/routes/admin/app-editor/+page.server.ts');
+    const legal = load('src/lib/server/legal.ts');
     const now = Math.floor(Date.now() / 1000);
     const key = 'businesses/a/branding/original.jpg';
     const foreignKey = 'businesses/b/branding/private.jpg';
@@ -286,6 +287,10 @@ async function checkBrandingStorage() {
         .run(...Object.values(row));
     };
     for (const id of ['a', 'b']) insert('businesses', { id, name: id, slug: id, sidebar_logo_url: id === 'a' ? url : '/api/documents/media/' + foreignKey, created_at: now, updated_at: now });
+    insert('users', { id: 'owner', email: 'owner@example.invalid', email_normalized: 'owner@example.invalid', created_at: now, updated_at: now });
+    insert('business_users', { business_id: 'a', user_id: 'owner', role: 'owner', permission_template: 'owner', created_at: now, updated_at: now });
+    insert('legal_agreements', { id: 'accepted', business_id: 'a', user_id: 'owner', agreement_key: legal.LIABILITY_AGREEMENT_KEY,
+      agreement_version: legal.LIABILITY_AGREEMENT_VERSION, accepted_at: now, created_at: now });
     const form = ({ name: businessName = 'a', remove = false, file } = {}) => {
       const data = new FormData(); data.set('business_name', businessName);
       if (remove) data.set('remove_logo', '1');
@@ -302,6 +307,12 @@ async function checkBrandingStorage() {
       console.log('PASS logo storage: ' + name);
     } finally { fixture.close(); }
   }
+  await check('logo upload still requires the current Terms without changing saved branding', async ({ sqlite, key, foreignKey, objects, jpg, save, current, url }) => {
+    sqlite.exec("DELETE FROM legal_agreements WHERE id='accepted'");
+    assert.equal((await save({ file: jpg() })).status, 428);
+    assert.equal(current().sidebar_logo_url, url);
+    assert.deepEqual(objects, new Set([key, foreignKey]));
+  });
   await check('a shared logo stays available until its final document reference is removed', async ({ insert, now, url, key, foreignKey, objects, save, current, admin, locals }) => {
     insert('documents', { id: 'shared-logo', business_id: 'a', title: 'Shared logo', slug: 'shared-logo', section: 'Docs', category: 'Kitchen', file_url: url, created_at: now, updated_at: now });
     assert.equal((await save({ remove: true })).success, true);
@@ -409,3 +420,67 @@ async function checkBrandingStorage() {
 }
 
 await checkBrandingStorage();
+
+async function checkMediaReadOutage() {
+  const fixture = createTestD1();
+  const { sqlite, db } = fixture;
+  const logs = [];
+  const load = loadServerModules({ '#lib/server/observability.ts': {
+    logOperationalEvent(entry) { logs.push(entry); }, logOperationalError(entry) { logs.push(entry); }
+  } });
+  const media = load('src/routes/api/documents/media/[...key]/+server.ts');
+  const { defaultAppFeatureModes } = load('src/lib/features/appFeatures.ts');
+  const now = Math.floor(Date.now() / 1000);
+  const documentKey = 'businesses/a/documents/handbook/fixture.pdf';
+  const menuKey = 'businesses/a/documents/menu/fixture.pdf';
+  const logoKey = 'businesses/a/branding/fixture.jpg';
+  const missingKey = 'businesses/a/documents/missing/fixture.pdf';
+  const fileUrl = key => '/api/documents/media/' + key;
+  const objects = new Map([[documentKey, 'handbook'], [menuKey, 'menu'], [logoKey, 'logo']]);
+  let outage = true, reads = 0;
+  const bucket = { async get(key) {
+    reads++;
+    if (outage) throw new Error('private storage provider details');
+    return objects.has(key) ? { body: objects.get(key), httpMetadata: { contentType: 'application/pdf' }, httpEtag: 'fixture' } : null;
+  } };
+  const locals = { DB: db, env: { DB: db, DOC_MEDIA: bucket }, businessId: 'a', userId: 'owner', userRole: 'admin',
+    businessRole: 'owner', businessPermissionTemplate: 'owner' };
+  const read = (key, context = locals) => media.GET({ params: { key }, locals: context,
+    request: new Request('https://criminiops.com' + fileUrl(key)) });
+  try {
+    for (const id of ['a', 'b']) sqlite.prepare('INSERT INTO businesses(id,name,slug,sidebar_logo_url,created_at,updated_at) VALUES(?,?,?,?,?,?)')
+      .run(id, id, id, id === 'a' ? fileUrl(logoKey) : null, now, now);
+    for (const [id, key, section] of [['document', documentKey, 'Docs'], ['menu', menuKey, 'Menu'], ['missing', missingKey, 'Docs']]) {
+      sqlite.prepare('INSERT INTO documents(id,business_id,title,slug,section,category,file_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(id, 'a', id, id, section, 'Kitchen', fileUrl(key), now, now);
+    }
+    const changesBefore = sqlite.prepare('SELECT total_changes() AS n').get().n;
+    for (const key of [documentKey, menuKey, logoKey]) {
+      const response = await read(key);
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(await response.text(), 'Document temporarily unavailable. Please try again.');
+    }
+    assert.equal(logs.filter(entry => entry.event === 'document_media_storage_unavailable').length, 3);
+    assert.equal(JSON.stringify(logs).includes('private storage provider details'), false);
+    assert.equal(sqlite.prepare('SELECT total_changes() AS n').get().n, changesBefore);
+    const beforeForeign = reads;
+    assert.equal((await read(documentKey, { ...locals, businessId: 'b' })).status, 404);
+    assert.equal(reads, beforeForeign, 'Another restaurant must be denied before the bucket is accessed');
+    assert.equal((await read(documentKey, { ...locals, featureModes: { ...defaultAppFeatureModes, documents: 'off' } })).status, 403);
+    assert.equal((await read(menuKey, { ...locals, featureModes: { ...defaultAppFeatureModes, menus: 'off' } })).status, 403);
+    assert.equal(reads, beforeForeign, 'Disabled document and menu features must be denied before the bucket is accessed');
+    outage = false;
+    for (const [key, body] of objects) {
+      const response = await read(key);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(await response.text(), body);
+    }
+    assert.equal((await read(missingKey)).status, 404);
+    assert.equal(sqlite.prepare('SELECT total_changes() AS n').get().n, changesBefore);
+    console.log('PASS document/menu/logo read outage: private 503, no provider details or writes, tenant denial and successful recovery');
+  } finally { fixture.close(); }
+}
+
+await checkMediaReadOutage();

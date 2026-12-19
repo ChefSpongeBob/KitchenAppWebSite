@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import type { R2ObjectBody } from '@cloudflare/workers-types';
 import { logOperationalEvent } from '#lib/server/observability.ts';
 import { hasBusinessCapability } from '#lib/server/permissions.ts';
 import { canAccessEmployeeSensitiveData } from '#lib/server/sensitive.ts';
@@ -271,7 +272,22 @@ export const GET: RequestHandler = async ({ params, locals, request }) => {
   if (onboardingAccess && !locals.sessionId) {
     return new Response('Unauthorized.', { status: 401, headers: { 'cache-control': 'private, no-store' } });
   }
-  const object = await bucket.get(key);
+  let object: R2ObjectBody | null;
+  try {
+    object = await bucket.get(key);
+  } catch {
+    logOperationalEvent({
+      level: 'error',
+      event: 'document_media_storage_unavailable',
+      request,
+      businessId: locals.businessId,
+      userId: locals.userId,
+      status: 503
+    });
+    return new Response('Document temporarily unavailable. Please try again.', {
+      status: 503, headers: { 'cache-control': 'private, no-store' }
+    });
+  }
   if (!object) {
     logOperationalEvent({
       level: 'warn',

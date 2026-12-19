@@ -88,13 +88,17 @@ const { outputFiles } = await build({
       }
       if(path==='/media') {
         const key=url.searchParams.get('foreign')?foreignKey:(await db.prepare("SELECT completed_i9_file_url FROM employee_i9_verifications WHERE id='verification'").first()).completed_i9_file_url.replace('/api/documents/media/','');
-        return media({params:{key},locals,request});
+        const mediaLocals=url.searchParams.has('outage') ? {...locals,env:{...locals.env,DOC_MEDIA:{
+          async get(){throw Error('synthetic provider detail must stay private');}
+        }}} : locals;
+        return media({params:{key},locals:mediaLocals,request});
       }
       return Response.json({template:await db.prepare("SELECT title,source_file_url FROM employee_onboarding_template_items WHERE id='template'").first(),
         verification:await db.prepare("SELECT status,verifier_name,completed_i9_file_url FROM employee_i9_verifications WHERE id='verification'").first(),
         copies:(await db.prepare('SELECT COUNT(*) n FROM employee_i9_document_copies').first()).n,
         audits:(await db.prepare('SELECT COUNT(*) n FROM account_audit_logs').first()).n,
         sensitiveAudits:(await db.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_physically_verified'").first()).n,
+        mediaAudits:(await db.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_onboarding_media_read'").first()).n,
         objects:(await bindings.DOC_MEDIA.list({limit:100})).objects.map(row=>row.key),
         foreignKeys:(await db.prepare('PRAGMA foreign_key_check').all()).results});
     }};` },
@@ -126,6 +130,13 @@ async function paused(path, during) {
 try {
   await request('/setup');
   const beforeInvalid=await request('/inspect');
+  const unavailable=await response('/media?outage=1');
+  assert.equal(unavailable.status,503);
+  assert.equal(unavailable.headers.get('cache-control'),'private, no-store');
+  assert.equal(await unavailable.text(),'Document temporarily unavailable. Please try again.');
+  assert.deepEqual(await request('/inspect'),beforeInvalid,'An unavailable private file must not create a read audit or change records');
+  assert.equal((await response('/media?outage=1&actor=manager')).status,403);
+  assert.equal((await response('/media?outage=1&foreign=1')).status,404);
   for(const path of ['/template?invalid=1','/verify?invalid=1','/verify?invalidCopy=1']) {
     assert.equal((await request(path)).status,400);
     assert.deepEqual(await request('/inspect'),beforeInvalid);
@@ -158,6 +169,7 @@ try {
   for(const audit of audited.audits){const metadata=JSON.parse(audit.metadata_json);assert.equal(metadata.recordKind,'direct_i9');assert.equal(metadata.recordId,direct.records[0].id);assert.equal(metadata.packageId,null);}
   await request('/alter-direct');assert.equal((await response('/direct-media')).status,503);
   assert.equal((await request('/direct-state')).audits.length,2);
+  console.log('PASS actual Workers/D1 private media: storage outage returns a private 503 without changing records or granting access');
   console.log('PASS actual Workers/D1/R2 private I-9 media rejects an altered stored object before returning bytes');
   console.log('PASS actual Workers/D1/R2: atomic I-9 rollback, barrier-controlled template/verification races, revoked authority, retained files, scoped deletes and private media denial');
 } finally {await runtime.dispose();}
