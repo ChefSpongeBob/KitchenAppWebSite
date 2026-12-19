@@ -1,4 +1,5 @@
 import { dev } from '$app/env';
+import { normalizeBusinessRole } from '#lib/auth/roles.ts';
 import { isAppFeatureReleased, type AppFeatureKey } from '#lib/features/appFeatures.ts';
 import { getAppBaseUrl, renderCriminiEmail, sendTransactionalEmail } from '#lib/server/email.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
@@ -656,9 +657,12 @@ async function loadOnboardingReviewRecipients(db: DB, event: OperationalEventRow
 
   return candidates
     .filter((row) => {
-      if (!departmentScopedTemplates.has(row.permission_template)) return true;
-      if (employeeDepartments.size === 0) return false;
+      const role = normalizeBusinessRole(row.business_role);
+      if (role === 'owner') return true;
       const managerDepartments = departmentsByUser.get(row.id) ?? new Set<string>();
+      const assignedManager = role === 'manager' && managerDepartments.size > 0;
+      if (!assignedManager && !departmentScopedTemplates.has(row.permission_template)) return true;
+      if (employeeDepartments.size === 0) return false;
       return Array.from(managerDepartments).some((department) => employeeDepartments.has(department));
     })
     .map(({ id, email, display_name }) => ({ id, email, display_name }));

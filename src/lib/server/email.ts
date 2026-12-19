@@ -345,6 +345,7 @@ function signupPlanDetails(planTier: string) {
 export async function sendSignupConfirmationEmail({
   env,
   origin,
+  businessId,
   ownerEmail,
   ownerName,
   ownerTitle,
@@ -353,6 +354,7 @@ export async function sendSignupConfirmationEmail({
 }: {
   env?: EmailEnv | null;
   origin: string;
+  businessId: string;
   ownerEmail: string;
   ownerName: string;
   ownerTitle?: string | null;
@@ -396,7 +398,7 @@ export async function sendSignupConfirmationEmail({
       '',
       'Crimini by NexusNorthSystemsTech, LLC'
     ].join('\n'),
-    idempotencyKey: `signup/${ownerEmail.toLowerCase()}`
+    idempotencyKey: `signup/${businessId}`
   });
 }
 

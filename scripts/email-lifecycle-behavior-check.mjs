@@ -135,7 +135,7 @@ try {
   assert.ok(escaped.includes('invite=fixture&amp;value=&quot;quoted&quot;'));
   sent.length = 0;
   await email.sendInviteEmail({ env, origin: env.APP_BASE_URL, inviteeEmail: 'employee@example.invalid', inviteCode: 'fixture', expiresAt: now + 3600, businessName: '<Restaurant>' });
-  await email.sendSignupConfirmationEmail({ env, origin: env.APP_BASE_URL, ownerEmail: 'owner@example.invalid', ownerName: '<Owner>', ownerTitle: 'Owner', businessName: '<Restaurant>', planTier: 'medium' });
+  await email.sendSignupConfirmationEmail({ env, origin: env.APP_BASE_URL, businessId: 'fixture-business', ownerEmail: 'owner@example.invalid', ownerName: '<Owner>', ownerTitle: 'Owner', businessName: '<Restaurant>', planTier: 'medium' });
   await email.sendEmployeeOnboardingPackageEmail({ env, origin: env.APP_BASE_URL, employeeEmail: 'employee@example.invalid', employeeName: 'Employee', businessName: 'Restaurant', packageId: 'fixture-packet' });
   await email.sendPasswordResetEmail({ env, origin: env.APP_BASE_URL, userEmail: 'employee@example.invalid', resetToken: 'fixture-reset' });
   await email.sendAccountDeletionRequestEmail({ env, origin: env.APP_BASE_URL, userEmail: 'employee@example.invalid', requestScope: 'user', requestId: 'fixture-deletion' });

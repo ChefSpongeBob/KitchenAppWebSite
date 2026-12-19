@@ -141,9 +141,9 @@ try {
     } };
     const response = await handle({ event, resolve: async () => { resolved = true; return new Response('Resolved', { headers: options.responseHeaders }); } });
     if (resolved) assert.equal(response.status, 200);
-    else assert.ok([303, 403].includes(response.status), `${path} must redirect or explicitly deny access, not fail`);
+    else assert.ok((options.allowedStatuses ?? [303, 403]).includes(response.status), `${path} must deny access with the expected status`);
     if (response.status === 303) assert.ok(response.headers.get('location'));
-    return { resolved, event, response };
+    return { resolved, event, response, cookies: values };
   };
   const gatedPaths = ['/schedule', '/my-schedule', '/admin/schedule', '/admin/schedule/settings', '/todo', '/todo/log', '/whiteboard', '/api/whiteboard', '/temper', '/api/temps', '/admin/sensors',
     '/lists', '/lists/preplists/daily', '/recipes', '/docs', '/menu', '/specials', '/vendors', '/admin/vendors', '/conversions', '/tools/food-cost', '/tools/safety-healthcode', '/tools/waste',
@@ -220,7 +220,10 @@ try {
     if (sql.includes('FROM employee_role_permissions')) statement.all = async () => { throw Error('Permission database unavailable'); };
     return statement;
   } };
-  assert.equal((await probe('/admin')).resolved, false, 'Failure reading explicit revocations must not restore role-default permissions');
+  const permissionOutage = await probe('/admin', { allowedStatuses: [503] });
+  assert.equal(permissionOutage.resolved, false, 'Failure reading explicit revocations must not restore role-default permissions');
+  assert.equal(permissionOutage.cookies.get('__Host-kitchen_session'), token, 'Permission outage must not revoke a valid login');
+  assert.match(permissionOutage.response.headers.get('cache-control') ?? '', /no-store/);
   runtimeEnv.DB = db;
   sqlite.exec("UPDATE business_trials SET status='pending_payment' WHERE business_id='a'");
   assert.equal((await probe('/app')).resolved, false);

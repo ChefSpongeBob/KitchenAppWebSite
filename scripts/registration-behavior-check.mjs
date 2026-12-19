@@ -175,7 +175,7 @@ await check('purchaser data, uploads, legal terms and billing agree without gran
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM communication_consent_events WHERE business_id=? AND user_id=?').get(business.id, user.id).n, 2);
   assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_onboarding_packages WHERE user_id=?').get(user.id).n, 0);
   assert.equal((await t.load('src/lib/server/trial.ts').getBusinessTrialAccess(t.db, business.id)).allowApp, false);
-  assert.equal(t.sent.length, 1); assert.equal(t.sent[0].businessName, business.name); assert.equal(t.sent[0].ownerEmail, email);
+  assert.equal(t.sent.length, 1); assert.equal(t.sent[0].businessName, business.name); assert.equal(t.sent[0].businessId, business.id); assert.equal(t.sent[0].ownerEmail, email);
 }, { owner: true });
 await check('a lost successful transaction response is recovered without deleting committed purchaser files', async t => {
   const batch = t.db.batch; let lost = false;

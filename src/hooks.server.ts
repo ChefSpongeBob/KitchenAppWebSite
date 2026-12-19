@@ -276,8 +276,9 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 				route: pathname,
 				status: 503
 			});
-			clearSessionCookies(event);
-			throw redirect(303, loginPath);
+			return applySecurityHeaders(new Response('Application temporarily unavailable.', {
+				status: 503, headers: { 'cache-control': 'no-store' }
+			}));
 		}
 		return resolvePublicOrAuthRoute();
 	}
@@ -649,19 +650,17 @@ const handleRequest: Handle = async ({ event, resolve }) => {
 		if (isRedirect(error)) {
 			throw error;
 		}
-		event.locals.platformDiagnosticStatus = 500;
+		event.locals.platformDiagnosticStatus = 503;
 		logOperationalError({
 			event: 'request_guard_error',
 			request: event.request,
 			route: pathname,
-			status: 500,
+			status: 503,
 			error
 		});
-		clearSessionCookies(event);
-		if (isPrivateRoute) {
-			throw redirect(303, expiredLoginPath);
-		}
-		return resolvePublicOrAuthRoute();
+		return applySecurityHeaders(new Response('Application temporarily unavailable.', {
+			status: 503, headers: { 'cache-control': 'no-store' }
+		}));
 	}
 };
 

@@ -23,7 +23,8 @@ try {
   }
   const token = 'isolated-workspace-session';
   insert('sessions', { id: 'session', user_id: 'shared', session_token_hash: await load('src/lib/server/auth.ts').hashSessionToken(token), created_at: now, last_seen_at: now, expires_at: now + 3600 });
-  const hooks = loadServerModules({ 'cloudflare:workers': { env: { DB: db }, waitUntil() {} },
+  const runtimeEnv = { DB: db };
+  const hooks = loadServerModules({ 'cloudflare:workers': { env: runtimeEnv, waitUntil() {} },
     '#lib/server/observability.ts': { logOperationalEvent() {}, logOperationalError() {} },
     '#lib/server/platformDiagnostics.ts': { async recordRequestDiagnostic() {} },
     '#lib/server/operationalEvents.ts': { async processOperationalEvents() {} } })('src/hooks.server.ts');
@@ -84,6 +85,43 @@ try {
   }
   sqlite.exec("UPDATE business_users SET role='owner', permission_template='owner' WHERE business_id='b' AND user_id='shared'");
   console.log('PASS actual two-restaurant route guard: staff and HR consultant access follows the selected membership, not owner authority in another restaurant');
+  runtimeEnv.DB = undefined;
+  try {
+    const unavailable = await submit({ path: '/app', method: 'GET' });
+    assert.equal(unavailable.response.status, 503, 'Missing D1 must be reported as an outage, not an expired login');
+    assert.equal(unavailable.cookies.get('__Host-kitchen_session'), token);
+    assert.equal(unavailable.cookies.get('kitchen_active_business'), 'b');
+    assert.match(unavailable.response.headers.get('cache-control') ?? '', /no-store/);
+    assert.equal(unavailable.resolved, false);
+  } finally { runtimeEnv.DB = db; }
+  const prepare = db.prepare;
+  db.prepare = () => { throw new Error('isolated D1 read outage'); };
+  try {
+    const unavailable = await submit({ path: '/app', method: 'GET' });
+    assert.equal(unavailable.response.status, 503, 'Failed session lookup must not turn into a login redirect');
+    assert.equal(unavailable.cookies.get('__Host-kitchen_session'), token);
+    assert.equal(unavailable.cookies.get('kitchen_active_business'), 'b');
+    assert.match(unavailable.response.headers.get('cache-control') ?? '', /no-store/);
+    assert.equal(unavailable.resolved, false);
+  } finally { db.prepare = prepare; }
+  db.prepare = (sql) => {
+    if (sql.includes('business_users')) throw new Error('isolated membership read outage');
+    return prepare(sql);
+  };
+  try {
+    const unavailable = await submit({ path: '/app', method: 'GET' });
+    assert.equal(unavailable.response.status, 503, 'Failed tenant lookup must not turn into a login redirect');
+    assert.equal(unavailable.cookies.get('__Host-kitchen_session'), token);
+    assert.equal(unavailable.cookies.get('kitchen_active_business'), 'b');
+    assert.equal(unavailable.resolved, false);
+  } finally { db.prepare = prepare; }
+  sqlite.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(now, 'session');
+  const revoked = await submit({ path: '/app', method: 'GET' });
+  assert.equal(revoked.response.status, 303, 'A genuinely revoked login must still be rejected');
+  assert.equal(revoked.response.headers.get('location'), '/login?error=session');
+  assert.equal(revoked.cookies.has('__Host-kitchen_session'), false);
+  sqlite.prepare('UPDATE sessions SET revoked_at = NULL WHERE id = ?').run('session');
+  console.log('PASS request guard resource failures preserve valid cookies and deny access; revoked sessions still clear access');
   assert.equal((await submit({ path: '/app/__data.json', method: 'GET', expected: 'a' })).response.status, 409);
   assert.equal((await submit({ path: '/app', method: 'GET' })).resolved, true, 'A fresh document reload selects the current restaurant');
   sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a'");

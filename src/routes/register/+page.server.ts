@@ -751,7 +751,7 @@ export const actions: Actions = {
             subjectType: 'employee_onboarding_package', subjectId: plan.packageId, title: 'Onboarding package ready' }, request);
         }
         if (!inviteCode) {
-          await sendSignupConfirmationEmail({ env: locals.env, origin: url.origin, ownerEmail: email,
+          await sendSignupConfirmationEmail({ env: locals.env, origin: url.origin, businessId: resolvedBusinessId, ownerEmail: email,
             ownerName: accountDisplayName, ownerTitle: ownerTitle || 'Owner', businessName, planTier });
         }
       } catch {

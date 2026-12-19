@@ -52,6 +52,18 @@ try {
   assert.equal((await process('onboarding.package.submitted')).delivered, 1);
   assert.deepEqual(sent.map(row => row.body.to).sort(), ['manager-kitchen@example.invalid','owner-a@example.invalid']);
   assert.ok(sent.every(row => !row.body.html.includes('<Test update>') && row.idempotencyKey));
+  for (const [id, department] of [['custom-kitchen', 'Kitchen'], ['custom-service', 'Service']]) {
+    insert('business_positions', { id: `position-${id}`, business_id: 'a', name: id, account_type: 'manager', base_template: 'general_manager', created_at: now, updated_at: now });
+    insert('users', { id, email: `${id}@example.invalid`, email_normalized: `${id}@example.invalid`, created_at: now, updated_at: now });
+    insert('business_users', { business_id: 'a', user_id: id, role: 'manager', permission_template: 'general_manager', position_id: `position-${id}`, created_at: now, updated_at: now });
+    insert('user_preferences', { user_id: id, email_updates: 1, email_updates_consented_at: now, updated_at: now });
+    insert('user_schedule_departments', { business_id: 'a', user_id: id, department, updated_at: now });
+  }
+  assert.equal((await process('onboarding.package.submitted')).delivered, 1);
+  assert.deepEqual(sent.map(row => row.body.to).sort(), [
+    'custom-kitchen@example.invalid', 'manager-kitchen@example.invalid', 'owner-a@example.invalid'
+  ], 'A custom manager position must only receive onboarding notices for its assigned department');
+  sqlite.prepare("UPDATE business_users SET is_active = 0 WHERE business_id = 'a' AND user_id IN ('custom-kitchen', 'custom-service')").run();
   assert.equal((await process('temperature.high')).skipped, 1);
   assert.equal(sent.length, 0);
   assert.equal(sqlite.prepare(`SELECT a.error_message FROM operational_event_delivery_attempts a
@@ -77,6 +89,13 @@ try {
   assert.equal(sent[0].body.html.includes('<Restaurant>'), false);
   await email.sendPasswordResetEmail({ env, origin: 'https://ignored.invalid', userEmail: 'employee-a@example.invalid', resetToken: 'test-reset-token' });
   assert.ok(sent[1].body.html.includes('https://criminiops.com/reset-password/test-reset-token'));
+  for (const businessId of ['restaurant-one', 'restaurant-two']) {
+    await email.sendSignupConfirmationEmail({ env, origin: env.APP_BASE_URL, ownerEmail: 'same-owner@example.invalid',
+      ownerName: 'Owner', businessName: businessId, businessId, planTier: 'medium' });
+  }
+  assert.notEqual(sent[2].idempotencyKey, sent[3].idempotencyKey,
+    'Distinct restaurant confirmations must not share a provider idempotency key');
+  assert.ok(sent[2].body.html.includes('restaurant-one') && sent[3].body.html.includes('restaurant-two'));
   responseMode = 'missing-id';
   assert.equal((await email.sendTransactionalEmail({ env, to: 'employee-a@example.invalid', subject: 'Test', html: '', text: '' })).sent, false);
   const originalError = console.error;
