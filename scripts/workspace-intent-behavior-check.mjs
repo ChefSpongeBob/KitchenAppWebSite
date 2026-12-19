@@ -53,6 +53,14 @@ try {
   const action = await enhanced.response.json();
   assert.equal(action.type, 'failure'); assert.equal(action.status, 409);
   assert.equal(parse(action.data).error, shared.WORKSPACE_CHANGED_MESSAGE, 'Use the installed Svelte serializer, not a guessed response shape');
+  const unaccepted = await submit({ expected: 'b' });
+  assert.equal(unaccepted.response.status, 428, 'A current workspace does not bypass the approved Terms requirement');
+  assert.equal(unaccepted.resolved, false);
+  const legal = load('src/lib/server/legal.ts');
+  await legal.recordLegalAgreementAcceptance(db, {
+    businessId: 'a', userId: 'shared', agreementKey: legal.LIABILITY_AGREEMENT_KEY,
+    agreementVersion: legal.LIABILITY_AGREEMENT_VERSION, acceptedAt: now, acceptanceSource: 'fixture'
+  });
   assert.equal((await submit({ expected: 'b' })).resolved, true);
   assert.equal((await submit({ query: 'b' })).resolved, true);
   assert.equal((await submit({ path: '/app/__data.json', method: 'GET', expected: 'a' })).response.status, 409);

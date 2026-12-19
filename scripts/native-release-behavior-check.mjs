@@ -13,7 +13,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
   const listeners = new Map(), timers = new Map(), files = new Map();
   const requests = [], writes = [], shares = [], errors = [];
   let business = 'restaurant-a', reply = () => new Response('a,b\n1,2', { headers: { 'content-type': 'text/csv' } });
-  let writeFailure = false, shareFailure = false, cancel = false, cleanupFailure = false, nextTimer = 0;
+  let writeFailure = false, shareFailure = false, cancel = false, cleanupFailure = false, missingEmptyCache = false, writeGate, nextTimer = 0;
   class Element { closest() { return this; } }
   class Anchor extends Element { constructor(href) { super(); this.href = new URL(href, origin).href; } }
   class Form { action = 'https://localhost/logout'; }
@@ -28,6 +28,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
             assert.equal(options.directory, 'CACHE');
             assert.equal(options.path, 'crimini-exports');
             if (cleanupFailure) throw Object.assign(Error('private cleanup failure'), { code: 'OS-PLUG-FILE-0007' });
+            if (missingEmptyCache && !files.size) throw Object.assign(Error('directory absent'), { code: 'OS-PLUG-FILE-0008' });
             files.clear();
           },
           async writeFile(options) {
@@ -36,6 +37,7 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
             if (writeFailure) throw Error('private native filesystem failure');
             writes.push(options);
             files.set(options.path, options.data);
+            if (writeGate) await writeGate;
             return { uri: 'file:///private/cache/' + options.path };
           },
           async deleteFile({ path }) { files.delete(path); }
@@ -70,7 +72,8 @@ function fixture({ native = true, origin = 'https://localhost' } = {}) {
     reply(value) { reply = typeof value === 'function' ? value : () => value; },
     business(value) { business = value; },
     writeFailure() { writeFailure = true; }, shareFailure() { shareFailure = true; }, cancel() { cancel = true; },
-    cleanupFailure() { cleanupFailure = true; },
+    cleanupFailure() { cleanupFailure = true; }, missingEmptyCache() { missingEmptyCache = true; },
+    deferWrite() { let release; writeGate = new Promise(resolve => { release = resolve; }); return release; },
     logout() { listeners.get('submit')?.({ target: new Form() }); }
   };
 }
@@ -120,6 +123,23 @@ console.log('PASS native exports: Android/iOS URLs, query scope, session/restaur
   console.log('PASS native I-9 export uses the private share cache and cleans up');
 }
 
+{
+  const f = fixture(); f.missingEmptyCache();
+  f.click('/reports/waste.csv'); await flush();
+  assert.equal(f.errors.length, 0, 'First use must allow a genuinely absent private cache directory');
+  assert.equal(f.shares.length, 1); assert.equal(f.files.size, 1);
+  f.dispose(); await flush(); assert.equal(f.files.size, 0);
+}
+{
+  const f = fixture(); const release = f.deferWrite();
+  f.click('/reports/waste.csv'); await flush(); assert.equal(f.writes.length, 1);
+  f.business('restaurant-b'); release(); await flush();
+  assert.equal(f.shares.length, 0, 'A restaurant change during a native write cannot share old data');
+  assert.equal(f.files.size, 0, 'The interrupted private file is removed');
+  f.dispose(); await flush();
+}
+console.log('PASS native downloads handle an absent first-use cache and an interrupted restaurant switch during file write');
+
 for (const [label, response] of [
   ['permission denial', () => new Response('private', { status: 403 })],
   ['expired session HTML', () => new Response('<html>login</html>', { headers: { 'content-type': 'text/html' } })],
@@ -127,6 +147,7 @@ for (const [label, response] of [
   ['wrong final origin', () => { const r = new Response('private', { headers: { 'content-type': 'text/csv' } }); Object.defineProperty(r, 'url', { value: 'https://evil.invalid/a.csv' }); return r; }],
   ['oversized header', () => new Response('private', { headers: { 'content-type': 'text/csv', 'content-length': 16 * 1024 * 1024 + 1 } })],
   ['oversized stream', () => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(16 * 1024 * 1024 + 1)); c.close(); } }), { headers: { 'content-type': 'text/csv' } })],
+  ['interrupted stream', () => new Response(new ReadableStream({ start(c) { c.error(Error('private stream failure')); } }), { headers: { 'content-type': 'text/csv' } })],
   ['empty body', () => new Response('', { headers: { 'content-type': 'text/csv' } })],
   ['offline', () => { throw Error('private network failure'); }]
 ]) {
@@ -196,7 +217,7 @@ for (const local of ['https://localhost', 'capacitor://localhost']) {
   });
   assert.equal(exports.nativeServerUrl('/api/documents/media/a/file.pdf'), 'https://criminiops.com/api/documents/media/a/file.pdf');
   assert.equal(exports.nativeServerUrl('/reports/waste.csv?start=2026-11-01'), 'https://criminiops.com/reports/waste.csv?start=2026-11-01');
-  for (const value of ['capacitor://other-host/api/temps', 'file:///api/documents/media/a.pdf', 'https://evil.invalid/api/temps', '/app']) {
+  for (const value of ['capacitor://other-host/api/documents/media/example.pdf', 'file:///api/documents/media/a.pdf', 'https://evil.invalid/api/documents/media/example.pdf', '/app']) {
     assert.equal(exports.nativeServerUrl(value), value);
   }
 }

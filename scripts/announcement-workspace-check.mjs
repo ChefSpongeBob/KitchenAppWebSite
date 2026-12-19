@@ -246,6 +246,14 @@ try {
     } });
     return { response, resolved };
   }
+  const unaccepted = await guarded({ method: 'POST' });
+  assert.equal(unaccepted.response.status, 428, 'A new announcement requires the approved one-time Terms');
+  assert.equal(unaccepted.resolved, false);
+  const legal = load('src/lib/server/legal.ts');
+  await legal.recordLegalAgreementAcceptance(test.db, {
+    businessId: 'announcement-a', userId: 'owner-announcement-a', agreementKey: legal.LIABILITY_AGREEMENT_KEY,
+    agreementVersion: legal.LIABILITY_AGREEMENT_VERSION, acceptedAt: now, acceptanceSource: 'fixture'
+  });
   for (const method of ['GET', 'POST']) {
     assert.equal((await guarded({ method })).resolved, true);
     assert.equal((await guarded({ method, session: '' })).resolved, false, 'Anonymous requests cannot reach the workspace');

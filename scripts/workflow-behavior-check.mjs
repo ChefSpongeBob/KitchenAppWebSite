@@ -118,7 +118,8 @@ try {
     real_name: 'Invited Person', display_name: 'Invited Person', birthday: '1990-03-04', user_phone: '2025550110',
     user_address_line_1: '1 Example Lane', user_city: 'Example', user_state: 'CO', user_postal_code: '80000',
     email_updates: '0', sms_updates: '0', emergency_contact_name: 'Contact', emergency_contact_phone: '2025550111',
-    emergency_contact_relationship: 'Friend' };
+    emergency_contact_relationship: 'Friend', terms_accepted: '1',
+    terms_version: load('src/lib/server/legal.ts').LIABILITY_AGREEMENT_VERSION };
   const registerEvent = fields => ({ locals: { DB: db, env: { DB: db, PASSWORD_PEPPER: 'workflow-test-only-pepper',
       SENSITIVE_DATA_KEY: 'workflow-test-only-sensitive-key', SENSITIVE_DATA_KEY_VERSION: 'test', APP_BASE_URL: 'https://criminiops.com' } },
     request: formRequest(fields, '/register?invite=TEST-INVITE-A'), url: new URL('https://criminiops.com/register?invite=TEST-INVITE-A'),
@@ -128,6 +129,9 @@ try {
   assert.equal(invalid.data.values.realName, values.real_name);
   assert.equal(invalid.data.values.userAddressLine1, values.user_address_line_1);
   assert.equal('password' in invalid.data.values, false);
+  assert.equal(sqlite.prepare('SELECT used_at FROM business_invites WHERE id=?').get('invite-a').used_at, null);
+  const unaccepted = await register.actions.default(registerEvent({ ...values, terms_accepted: '' }));
+  assert.equal(unaccepted.status, 400, 'Invitation registration still requires the approved agreement');
   assert.equal(sqlite.prepare('SELECT used_at FROM business_invites WHERE id=?').get('invite-a').used_at, null);
   await assert.rejects(async () => {
     const result = await register.actions.default(registerEvent(values));
