@@ -41,6 +41,13 @@ if (!gradle) {
 
   if (gradle.includes('com.android.billingclient:billing')) pass('Google Play Billing dependency is present');
   else fail('Google Play Billing dependency is missing');
+
+  const dataStoreVersion = gradle.match(/implementation\s+["']androidx\.datastore:datastore:([^"']+)["']/)?.[1];
+  if (dataStoreVersion === '1.2.1') {
+    pass('AndroidX DataStore 1.2.1 is pinned for verified 16 KB native alignment');
+  } else {
+    fail('AndroidX DataStore must remain pinned to 1.2.1 until the packaged 16 KB alignment is reverified');
+  }
 }
 
 const capacitorRaw = read(capacitorPath);

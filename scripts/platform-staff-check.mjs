@@ -303,6 +303,7 @@ const hooks = load('src/hooks.server.ts', {
   '#lib/server/schemaGuard.ts': { wrapProductionSchemaGuard: db => db },
   '#lib/server/observability.ts': { logOperationalEvent: () => {}, logOperationalError: () => {} },
   '#lib/server/platformDiagnostics.ts': { recordRequestDiagnostic: async () => {} },
+  '#lib/server/sharedContentTerms.ts': { sharedContentTermsFailure: async () => null },
   '#lib/server/operationalEvents.ts': {}, '#lib/server/platformStaff.ts': staff
 });
 function hookEvent(path, token = 'owner-token', options = {}) {

@@ -1,6 +1,6 @@
 # Crimini DB And Route Inventory
 
-Updated: 2026-12-16 (original schema reference through 0120; focused migration 0121 supplement below; broader route reconciliation remains open)
+Updated: 2026-12-19 (schema fixture and migration references through 0123; broader route reconciliation remains open)
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
 
@@ -8,7 +8,13 @@ This file is the working map for DB table names, column names, and the code path
 
 - `document_media_cleanup_retries` holds only a tenant ID, private R2 object key, enqueue/due times, attempt count and generation. It is keyed by `(business_id, object_key)` and has a due-time index. The key is operationally sensitive and is not shown to restaurant users or written to logs.
 - `src/lib/server/documentMediaCleanup.ts` records only failed or hold-deferred document/HR/branding cleanup candidates, then rechecks current tenant references and workspace holds before a bounded retry. The existing scheduled dispatcher uses its current D1 and private R2 bindings; it does not list or sweep the bucket. No existing R2 object or restaurant row is changed by the migration.
-- This supplement does not update the older through-0120 aggregate counts below or imply that D1 and R2 deletions are atomic. The private completion checklist tracks release and controlled acceptance.
+- D1 and R2 deletion are not atomic. The aggregate counts below are updated against the isolated migrated fixture through 0123; they are not a fresh production-schema inspection. The private completion checklist tracks release and controlled acceptance.
+
+## Migration 0122 Account Business Closure Supplement
+
+- `account_business_closures` records an explicit owner-requested closure per restaurant, links it to the verified account-deletion request and records the Staff handoff attestation. The partial unique index permits one requested/closed closure per restaurant; indexed paths cover business/status, request, and owner/status/business lookups.
+- `migrations/0122_account_business_closures.sql` also blocks reactivation of a closed restaurant and its trial entitlement. `src/lib/server/deletionRequests.ts`, `src/lib/server/accountLifecycle.ts`, and `src/lib/server/ownershipTransfers.ts` create, withdraw and authorize closure records; `src/lib/server/storeBilling.ts` and `src/lib/server/trial.ts` preserve the closed state across store/trial refresh. `src/routes/api/internal/schema-readiness/+server.ts` validates the table and columns.
+- Closure preserves restaurant and employer records and does not cancel store billing. These schema observations do not establish retention policy, successful record handoff, legal acceptance or production closure.
 
 ## Migration 0121 I-9 Evidence Supplement
 
@@ -36,7 +42,7 @@ This file is the working map for DB table names, column names, and the code path
 - The creator and document routes already check names within the active business. The old global constraints contradicted those queries and blocked different restaurants from using the same titles; this is not a routing or authorization change.
 - Rebuild preserves every existing column, ID, timestamp, child item, and file reference. Only `checklist_items` and `list_items` have cascade dependencies on these parent tables; migration staging restores those rows within the transaction. No final new table, tenant, redirect, or seeded content.
 - `test:schema-namespaces` executes rollback, preservation, cross-tenant/same-tenant uniqueness, every tenant table's unique-index review, and actual schema-readiness checks. Globally unique invite codes, factory device/node serials, and global shift-reference keys remain intentional; tenant names and content are not shared.
-- `scripts/fixtures/current-schema.sql` is schema-only through 0110; the isolated test helper applies subsequent migrations through 0119. It contains no exported account/business/HR rows. Isolated test results alone do not prove live migration status; deployment and live readiness evidence stay in the local `PROJECT_HANDOFF.md`.
+- `scripts/fixtures/current-schema.sql` is schema-only through 0110; `scripts/helpers/test-d1.mjs` applies migrations 0111 through 0123 to the fixture. It contains no exported account/business/HR rows. Isolated test results alone do not prove live migration status; deployment and live readiness evidence stay in the local `PROJECT_HANDOFF.md`.
 
 ## Verified Account Lifecycle (Migration 0120)
 
@@ -50,8 +56,8 @@ This file is the working map for DB table names, column names, and the code path
 
 ## Summary
 
-- Tables inventoried: 122, including D1 bookkeeping and migration 0120
-- Tables with `business_id`: 103
+- Tables inventoried: 124, including D1 bookkeeping and migrations through 0123
+- Tables with `business_id`: 105
 - Tables with approved alternate tenant columns: 2
 - Approved global/system/root classifications: 23 (includes optional-context tables also counted under `business_id`; these are not disjoint totals)
 - Tables with `user_id`: 47
