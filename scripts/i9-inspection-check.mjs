@@ -55,12 +55,18 @@ await check('I-9 archive contains original PDF, selected prior activity, escaped
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_records_exported'").get().n,1);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_records_exported'").get().n,1);
 });
-await check('I-9 upload identity survives account pseudonymization without exposing the encrypted snapshot',async t=>{
+await check('I-9 audit identity survives key rotation and account pseudonymization without exposing the encrypted snapshot',async t=>{
   const verificationMetadata=JSON.stringify({packageId:'packet-a',documentSelection:'list_a',copiesRetained:1,everifyPhotoMatch:false});
-  const verificationEvidence=await t.load('src/lib/server/i9AuditEvidence.ts').prepareI9ActorEvidence(t.db,t.locals.env,'a','employee','staff',
+  const fixtureSecret=t.locals.env.SENSITIVE_DATA_KEY;
+  const legacySecret='isolated-i9-legacy-actor-key-material-only-0001';
+  const legacyEnv={SENSITIVE_DATA_KEY:legacySecret,SENSITIVE_DATA_KEY_VERSION:'i9-legacy-actor-v1'};
+  const verificationEvidence=await t.load('src/lib/server/i9AuditEvidence.ts').prepareI9ActorEvidence(t.db,legacyEnv,'a','employee','staff',
     'verified-event','employee_i9_physically_verified',now,verificationMetadata);
   t.insert('employee_sensitive_record_audit',{id:'verified-event',business_id:'a',user_id:'employee',actor_user_id:'staff',
     action:'employee_i9_physically_verified',metadata_json:verificationMetadata,created_at:now,i9_evidence_json:verificationEvidence.encrypted});
+  const currentEnv={SENSITIVE_DATA_KEY:'isolated-i9-current-rotated-key-material-only-0002',SENSITIVE_DATA_KEY_VERSION:'i9-current-v2',
+    SENSITIVE_DATA_PREVIOUS_KEYS:JSON.stringify({fixture:fixtureSecret,'i9-legacy-actor-v1':legacySecret})};
+  t.locals.env={...t.locals.env,...currentEnv};
   const row=t.sqlite.prepare("SELECT i9_evidence_json FROM employee_sensitive_record_audit WHERE id='previous'").get();
   assert.doesNotMatch(row.i9_evidence_json,/Example uploader|staff@example\.invalid/);
   t.sqlite.exec("UPDATE users SET display_name='',email='',email_normalized='deleted:staff',is_active=0,deleted_at=1 WHERE id='staff'");
@@ -69,6 +75,10 @@ await check('I-9 upload identity survives account pseudonymization without expos
   assert.match(activity,/Example uploader/);assert.match(activity,/staff@example\.invalid/);
   assert.match(activity,/Synthetic verifier/);assert.match(activity,/staff@example\.invalid/);
   assert.match(activity,/employee_i9_physically_verified/);
+  const auditCount=t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_records_exported'").get().n;
+  t.locals.env={...t.locals.env,SENSITIVE_DATA_PREVIOUS_KEYS:JSON.stringify({fixture:fixtureSecret})};
+  assert.equal((await t.inspection.createI9InspectionExport(t.locals,t.request,'employee',null)).status,503);
+  assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_i9_records_exported'").get().n,auditCount);
 });
 await check('I-9 export rejects changed file bytes, evidence and missing upload audit',async t=>{
   const changed=t.bytes.slice();changed[changed.length-2]^=1;t.objects.set(t.key,changed);
