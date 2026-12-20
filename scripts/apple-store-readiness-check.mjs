@@ -82,12 +82,10 @@ expect('src/routes/billing/+page.svelte', 'billing page shows subscription purch
   source.includes('href="/account-deletion"')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'Apple phase tracks App Store manual requirements', (source) =>
-  source.includes('13. Store submissions') &&
-  source.includes('Apple: app record') &&
-  source.includes('App Store Connect') &&
-  source.includes('TestFlight') &&
-  source.includes('privacy disclosures')
+expect('migrations/0059_store_entitlements.sql', 'App Store plan product identifiers are present in the native catalog', (source) =>
+  source.includes("('app_store:crimini.plan.small.monthly', 'app_store', 'crimini.plan.small.monthly'") &&
+  source.includes("('app_store:crimini.plan.medium.monthly', 'app_store', 'crimini.plan.medium.monthly'") &&
+  source.includes("('app_store:crimini.plan.large.monthly', 'app_store', 'crimini.plan.large.monthly'")
 );
 
 const failed = checks.filter((check) => !check.ok);

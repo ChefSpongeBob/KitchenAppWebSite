@@ -3,6 +3,7 @@ import {
 	normalizeStore,
 	activateVerifiedStoreEntitlement,
 	applyVerifiedEntitlementsToBusiness,
+	isStoreProductAvailableForSale,
 	readStoreProduct,
 	recordStorePurchaseEvent,
 	sha256Hex,
@@ -62,6 +63,12 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 		if (!product) {
 			return json({ ok: false, error: 'Unknown store product.' }, { status: 400 });
 		}
+		if (!isStoreProductAvailableForSale(product)) {
+			return json(
+				{ ok: false, error: 'This store product is not currently available.' },
+				{ status: 409, headers: { 'cache-control': 'no-store' } }
+			);
+		}
 		const env = locals.env ?? ({ DB: locals.DB } as App.RuntimeEnv);
 		if (!isStoreVerificationConfigured(env, store)) {
 			return json({ ok: false, status: 'pending_verification', message: 'Store verification is not configured yet.' },
@@ -77,6 +84,22 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 			hasTransactionId: Boolean(transactionId)
 		};
 
+		const claimAccepted = await upsertPendingStoreEntitlement(locals.DB, {
+			businessId: locals.businessId,
+			ownerUserId: locals.userId,
+			product,
+			purchaseTokenHash: tokenHash,
+			originalTransactionId: originalTransactionId || null,
+			transactionId: transactionId || null,
+			rawPayload: eventPayload
+		});
+		if (!claimAccepted) {
+			return json(
+				{ ok: false, error: 'This purchase is already associated with another workspace.' },
+				{ status: 409, headers: { 'cache-control': 'no-store' } }
+			);
+		}
+
 		await recordStorePurchaseEvent(locals.DB, {
 			businessId: locals.businessId,
 			userId: locals.userId,
@@ -90,16 +113,6 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 			rawPayload: eventPayload
 		});
 
-		await upsertPendingStoreEntitlement(locals.DB, {
-			businessId: locals.businessId,
-			ownerUserId: locals.userId,
-			product,
-			purchaseTokenHash: tokenHash,
-			originalTransactionId: originalTransactionId || null,
-			transactionId: transactionId || null,
-			rawPayload: eventPayload
-		});
-
 		const verification = await verifyStorePurchase(env, {
 			store,
 			productId,
@@ -108,15 +121,22 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 			transactionId: transactionId || null
 		});
 
-		if (verification.verified && verification.status === 'active') {
+		if (
+			verification.verified &&
+			(verification.status === 'active' || verification.status === 'grace_period')
+		) {
 			await activateVerifiedStoreEntitlement(locals.DB, {
 				businessId: locals.businessId,
 				store,
 				productId,
+				status: verification.status,
 				currentPeriodStart: verification.currentPeriodStart ?? null,
 				currentPeriodEnd: verification.currentPeriodEnd ?? null,
 				expiresAt: verification.currentPeriodEnd ?? null,
 				autoRenewing: verification.autoRenewing ?? true,
+				purchaseTokenHash: tokenHash,
+				originalTransactionId: originalTransactionId || null,
+				transactionId: transactionId || null,
 				rawPayload: verification.rawPayload
 			});
 			await applyVerifiedEntitlementsToBusiness(locals.DB, locals.businessId);
@@ -164,7 +184,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 			return json(
 				{
 					ok: true,
-					status: 'active',
+					status: verification.status,
 					message: 'Purchase verified.'
 				},
 				{ status: 200, headers: { 'cache-control': 'no-store' } }

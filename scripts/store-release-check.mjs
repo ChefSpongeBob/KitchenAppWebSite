@@ -41,14 +41,15 @@ expect('src/routes/billing/+page.svelte', 'Billing page supports native purchase
   source.includes('Manage Subscription')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'Store billing setup doc exists', (source) =>
-  source.includes('crimini.plan.small.monthly') &&
-  source.includes('APP_STORE_PRIVATE_KEY') &&
-  source.includes('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON')
+expect('migrations/0101_billing_prices_and_sensor_addon.sql', 'Current store plan identifiers and prices are defined in the billing catalog', (source) =>
+  source.includes("WHEN 'crimini.plan.small.monthly' THEN 2900") &&
+  source.includes("WHEN 'crimini.plan.medium.monthly' THEN 4900") &&
+  source.includes("WHEN 'crimini.plan.large.monthly' THEN 6900")
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'Store readiness tracker references billing setup', (source) =>
-  source.includes('Native app id / bundle id') && source.includes('Cloudflare Secrets')
+expect('src/lib/server/storeVerification.ts', 'Store verification credentials are server-side configuration', (source) =>
+  source.includes('APP_STORE_PRIVATE_KEY') &&
+  source.includes('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON')
 );
 
 const failed = checks.filter((check) => !check.ok);

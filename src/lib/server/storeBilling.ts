@@ -30,6 +30,17 @@ export type StoreProduct = {
 	active: number;
 };
 
+export function isStoreProductAvailableForSale(
+	product: Pick<StoreProduct, 'plan_tier' | 'entitlement_key' | 'addon_temp_monitoring'>
+) {
+	if (product.plan_tier !== null) return true;
+	return (
+		product.entitlement_key === 'addon_temp_monitoring' &&
+		product.addon_temp_monitoring === 1 &&
+		isAppFeatureReleased('temps')
+	);
+}
+
 let storeBillingPlaceholderSchemaEnsured = false;
 
 function normalizePreference(value: string | null | undefined): StoreBillingPreference {
@@ -209,10 +220,7 @@ export async function readStoreProducts(db: D1, store?: BillingStore | null) {
 	const rows = store
 		? await statement.bind(store).all<StoreProduct>()
 		: await statement.all<StoreProduct>();
-	return (rows.results ?? []).filter((product) =>
-		isAppFeatureReleased('temps') || product.plan_tier !== null ||
-		(product.addon_temp_monitoring !== 1 && product.entitlement_key !== 'addon_temp_monitoring')
-	);
+	return (rows.results ?? []).filter(isStoreProductAvailableForSale);
 }
 
 export async function readStoreProduct(db: D1, store: BillingStore, productId: string) {
@@ -367,7 +375,12 @@ export async function upsertPendingStoreEntitlement(
 ) {
 	const now = args.now ?? Math.floor(Date.now() / 1000);
 	const id = crypto.randomUUID();
-	await db
+	const identifiers = [
+		args.purchaseTokenHash ?? null,
+		args.originalTransactionId ?? null,
+		args.transactionId ?? null
+	];
+	const result = await db
 		.prepare(
 			`
       INSERT INTO business_store_entitlements (
@@ -387,7 +400,18 @@ export async function upsertPendingStoreEntitlement(
         created_at,
         updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_verification', ?, ?, ?)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_verification', ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM business_store_entitlements existing
+        WHERE existing.store = ?
+          AND existing.business_id <> ?
+          AND (
+            (? IS NOT NULL AND existing.purchase_token_hash = ?)
+            OR (? IS NOT NULL AND existing.original_transaction_id = ?)
+            OR (? IS NOT NULL AND existing.latest_transaction_id = ?)
+          )
+      )
       ON CONFLICT(business_id, store, product_id) DO UPDATE SET
         owner_user_id = excluded.owner_user_id,
         entitlement_key = excluded.entitlement_key,
@@ -416,10 +440,57 @@ export async function upsertPendingStoreEntitlement(
 			args.transactionId ?? null,
 			safeJson(args.rawPayload),
 			now,
-			now
+			now,
+			args.product.store,
+			args.businessId,
+			identifiers[0],
+			identifiers[0],
+			identifiers[1],
+			identifiers[1],
+			identifiers[2],
+			identifiers[2]
 		)
 		.run();
-	storeBillingPlaceholderSchemaEnsured = true;
+	if (result.meta.changes > 0) {
+		storeBillingPlaceholderSchemaEnsured = true;
+		return true;
+	}
+
+	const claimedElsewhere = await db
+		.prepare(
+			`
+      SELECT 1 AS claimed
+      FROM business_store_entitlements existing
+      WHERE existing.store = ?
+        AND existing.business_id <> ?
+        AND (
+          (? IS NOT NULL AND existing.purchase_token_hash = ?)
+          OR (? IS NOT NULL AND existing.original_transaction_id = ?)
+          OR (? IS NOT NULL AND existing.latest_transaction_id = ?)
+        )
+      LIMIT 1
+    `
+		)
+		.bind(
+			args.product.store,
+			args.businessId,
+			identifiers[0], identifiers[0],
+			identifiers[1], identifiers[1],
+			identifiers[2], identifiers[2]
+		)
+		.first();
+	if (claimedElsewhere) return false;
+
+	const sameBusinessProduct = await db
+		.prepare(
+			`SELECT 1 AS existing FROM business_store_entitlements
+			 WHERE business_id = ? AND store = ? AND product_id = ? LIMIT 1`
+		)
+		.bind(args.businessId, args.product.store, args.product.product_id)
+		.first();
+	const accepted = Boolean(sameBusinessProduct);
+	if (accepted) storeBillingPlaceholderSchemaEnsured = true;
+	return accepted;
 }
 
 export async function activateVerifiedStoreEntitlement(
@@ -428,10 +499,14 @@ export async function activateVerifiedStoreEntitlement(
 		businessId: string;
 		store: BillingStore;
 		productId: string;
+		status: 'active' | 'grace_period';
 		currentPeriodStart?: number | null;
 		currentPeriodEnd?: number | null;
 		expiresAt?: number | null;
 		autoRenewing?: boolean;
+		purchaseTokenHash?: string | null;
+		originalTransactionId?: string | null;
+		transactionId?: string | null;
 		rawPayload?: unknown;
 		now?: number;
 	}
@@ -441,23 +516,30 @@ export async function activateVerifiedStoreEntitlement(
 		.prepare(
 			`
       UPDATE business_store_entitlements
-      SET status = 'active',
+      SET status = ?,
           current_period_start = ?,
           current_period_end = ?,
           expires_at = ?,
           auto_renewing = ?,
           verified_at = ?,
+          purchase_token_hash = COALESCE(?, purchase_token_hash),
+          original_transaction_id = COALESCE(?, original_transaction_id),
+          latest_transaction_id = COALESCE(?, latest_transaction_id),
           raw_payload_json = COALESCE(?, raw_payload_json),
           updated_at = ?
       WHERE business_id = ? AND store = ? AND product_id = ?
     `
 		)
 		.bind(
+			args.status,
 			args.currentPeriodStart ?? null,
 			args.currentPeriodEnd ?? null,
 			args.expiresAt ?? args.currentPeriodEnd ?? null,
 			args.autoRenewing ? 1 : 0,
 			now,
+			args.purchaseTokenHash ?? null,
+			args.originalTransactionId ?? null,
+			args.transactionId ?? null,
 			args.rawPayload ? safeJson(args.rawPayload) : null,
 			now,
 			args.businessId,

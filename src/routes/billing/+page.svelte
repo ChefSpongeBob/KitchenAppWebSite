@@ -207,10 +207,14 @@
 		purchaseStatus = '';
 		try {
 			const restored = await CriminiBilling.restorePurchases();
-			for (const purchase of restored.purchases) {
+			const supportedProductIds = new Set(availableProducts.map((product) => product.productId));
+			const supportedPurchases = restored.purchases.filter(
+				(purchase) => purchase.store === nativeStore && supportedProductIds.has(purchase.productId)
+			);
+			for (const purchase of supportedPurchases) {
 				await postNativePurchase(purchase);
 			}
-			purchaseStatus = restored.purchases.length ? 'Restore received.' : 'Nothing to restore.';
+			purchaseStatus = supportedPurchases.length ? 'Restore received.' : 'Nothing to restore.';
 		} catch (error) {
 			purchaseStatus = error instanceof Error ? error.message : 'Restore failed.';
 		} finally {

@@ -2,8 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import {
 	findStoreEntitlementForLifecycle,
 	refreshBusinessBillingState,
-	updateStoreEntitlementLifecycle,
-	type StoreEntitlementStatus
+	updateStoreEntitlementLifecycle
 } from '#lib/server/storeBilling.ts';
 import { verifyStorePurchase } from '#lib/server/storeVerification.ts';
 import { bearerTokenFromRequest, constantTimeTokenEqual } from '#lib/server/requestTokens.ts';
@@ -63,42 +62,6 @@ function decodeTransaction(signedTransactionInfo: string | undefined) {
 	} catch {
 		return null;
 	}
-}
-
-function mapAppleStatus(
-	notificationType: string,
-	subtype: string | null,
-	transaction: ReturnType<typeof decodeTransaction>
-): { status: StoreEntitlementStatus; autoRenewing: boolean | null } {
-	const type = notificationType.toUpperCase();
-	const normalizedSubtype = String(subtype ?? '').toUpperCase();
-	const now = Date.now();
-	const expiresAtMs = Number(transaction?.expiresDate ?? 0);
-	const unexpired = !expiresAtMs || expiresAtMs > now;
-
-	if (transaction?.revocationDate || type === 'REFUND' || type === 'REVOKE') {
-		return { status: 'refunded', autoRenewing: false };
-	}
-	if (type === 'EXPIRED' || type === 'GRACE_PERIOD_EXPIRED') {
-		return { status: 'expired', autoRenewing: false };
-	}
-	if (type === 'DID_FAIL_TO_RENEW') {
-		return {
-			status: normalizedSubtype === 'GRACE_PERIOD' ? 'grace_period' : 'past_due',
-			autoRenewing: true
-		};
-	}
-	if (type === 'DID_CHANGE_RENEWAL_STATUS') {
-		return {
-			status: unexpired ? 'active' : 'expired',
-			autoRenewing: normalizedSubtype !== 'AUTO_RENEW_DISABLED'
-		};
-	}
-	if (type === 'DID_RENEW' || type === 'SUBSCRIBED' || type === 'DID_RECOVER') {
-		return { status: 'active', autoRenewing: true };
-	}
-	if (!unexpired) return { status: 'expired', autoRenewing: false };
-	return { status: 'active', autoRenewing: null };
 }
 
 async function markWebhook(
@@ -171,40 +134,28 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		return json({ ok: true, status: 'unmatched' }, { status: 202 });
 	}
 
-	const lifecycle = mapAppleStatus(notification.eventType, notification.subtype, transaction);
 	const verification = await verifyStorePurchase(locals.env ?? ({ DB: db } as App.RuntimeEnv), {
 		store: 'app_store',
 		productId: transaction.productId,
 		originalTransactionId: transaction.originalTransactionId ?? null,
 		transactionId: transaction.transactionId ?? null
 	});
-	if (verification.configured && !verification.verified && verification.status === 'pending') {
+	if (
+		!verification.configured ||
+		verification.status === 'pending' ||
+		verification.productId !== transaction.productId
+	) {
 		await markWebhook(db, 'app_store', notification.eventId, 'failed');
-		return json({ ok: true, status: 'verification_pending' }, { status: 202 });
+		return json({ ok: true, status: 'verification_pending' }, { status: 503 });
 	}
-	const terminalNotification = ['REFUND', 'REVOKE', 'EXPIRED', 'GRACE_PERIOD_EXPIRED'].includes(
-		notification.eventType.toUpperCase()
-	);
-	const status: StoreEntitlementStatus =
-		verification.configured && !terminalNotification
-			? verification.status === 'pending'
-				? lifecycle.status
-				: verification.status
-			: lifecycle.status;
-	const currentPeriodStart = transaction.purchaseDate
-		? Math.floor(Number(transaction.purchaseDate) / 1000)
-		: null;
-	const currentPeriodEnd = transaction.expiresDate
-		? Math.floor(Number(transaction.expiresDate) / 1000)
-		: null;
 
 	await updateStoreEntitlementLifecycle(db, {
 		entitlementId: entitlement.id,
-		status,
-		currentPeriodStart: verification.currentPeriodStart ?? currentPeriodStart,
-		currentPeriodEnd: verification.currentPeriodEnd ?? currentPeriodEnd,
-		expiresAt: verification.currentPeriodEnd ?? currentPeriodEnd,
-		autoRenewing: verification.autoRenewing ?? lifecycle.autoRenewing,
+		status: verification.status,
+		currentPeriodStart: verification.currentPeriodStart ?? null,
+		currentPeriodEnd: verification.currentPeriodEnd ?? null,
+		expiresAt: verification.currentPeriodEnd ?? null,
+		autoRenewing: verification.autoRenewing ?? null,
 		originalTransactionId: transaction.originalTransactionId ?? null,
 		transactionId: transaction.transactionId ?? null,
 		rawPayload: { notification, transaction, verification: verification.rawPayload ?? null }

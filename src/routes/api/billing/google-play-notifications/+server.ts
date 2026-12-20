@@ -3,8 +3,7 @@ import {
 	findStoreEntitlementForLifecycle,
 	refreshBusinessBillingState,
 	sha256Hex,
-	updateStoreEntitlementLifecycle,
-	type StoreEntitlementStatus
+	updateStoreEntitlementLifecycle
 } from '#lib/server/storeBilling.ts';
 import { verifyStorePurchase } from '#lib/server/storeVerification.ts';
 import { bearerTokenFromRequest, constantTimeTokenEqual } from '#lib/server/requestTokens.ts';
@@ -51,38 +50,6 @@ function decodePubSubMessage(body: Record<string, unknown>) {
 			payload: body,
 			subscription: undefined
 		};
-	}
-}
-
-function fallbackGoogleStatus(notificationType?: number): {
-	status: StoreEntitlementStatus;
-	autoRenewing: boolean | null;
-} {
-	switch (notificationType) {
-		case 1: // recovered
-		case 2: // renewed
-		case 4: // purchased
-		case 7: // restarted
-		case 8: // price change confirmed
-		case 9: // deferred
-		case 11: // pause schedule changed
-		case 19: // price step-up consent updated
-			return { status: 'active', autoRenewing: true };
-		case 3: // canceled, usually access remains until expiry
-			return { status: 'active', autoRenewing: false };
-		case 5:
-		case 10:
-			return { status: 'past_due', autoRenewing: false };
-		case 6:
-			return { status: 'grace_period', autoRenewing: true };
-		case 12:
-			return { status: 'refunded', autoRenewing: false };
-		case 13:
-			return { status: 'expired', autoRenewing: false };
-		case 20:
-			return { status: 'canceled', autoRenewing: false };
-		default:
-			return { status: 'pending_verification', autoRenewing: null };
 	}
 }
 
@@ -166,26 +133,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		productId: subscription.subscriptionId,
 		purchaseToken: subscription.purchaseToken
 	});
-	const fallback = fallbackGoogleStatus(subscription.notificationType);
-	const status: StoreEntitlementStatus = verification.configured
-		? verification.status === 'pending'
-			? 'pending_verification'
-			: verification.status
-		: fallback.status;
-	const autoRenewing = verification.configured ? verification.autoRenewing ?? null : fallback.autoRenewing;
-
-	if (verification.configured && !verification.verified && verification.status === 'pending') {
+	if (
+		!verification.configured ||
+		verification.status === 'pending' ||
+		verification.productId !== subscription.subscriptionId
+	) {
 		await markWebhook(db, 'google_play', notification.eventId, 'failed');
-		return json({ ok: true, status: 'verification_pending' }, { status: 202 });
+		return json({ ok: true, status: 'verification_pending' }, { status: 503 });
 	}
 
 	await updateStoreEntitlementLifecycle(db, {
 		entitlementId: entitlement.id,
-		status,
+		status: verification.status as 'active' | 'expired' | 'canceled' | 'grace_period' | 'past_due',
 		currentPeriodStart: verification.currentPeriodStart ?? null,
 		currentPeriodEnd: verification.currentPeriodEnd ?? null,
 		expiresAt: verification.currentPeriodEnd ?? null,
-		autoRenewing,
+		autoRenewing: verification.autoRenewing ?? null,
 		rawPayload: { notification: notification.payload, verification: verification.rawPayload ?? null }
 	});
 	await refreshBusinessBillingState(db, entitlement.business_id);

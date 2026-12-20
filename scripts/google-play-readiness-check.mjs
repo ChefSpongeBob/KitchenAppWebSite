@@ -119,14 +119,10 @@ expect('src/routes/api/billing/google-play-notifications/+server.ts', 'Google Pl
   source.includes('refreshBusinessBillingState')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'Google Play phase tracks Play Console manual requirements', (source) =>
-  source.includes('13. Store submissions') &&
-  source.includes('Google Play: app record') &&
-  source.includes('Google Play') &&
-  /Data Safety|data safety/.test(source) &&
-  source.includes('internal testing') &&
-  source.includes('crimini.plan.small.monthly') &&
-  source.includes('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON')
+expect('migrations/0059_store_entitlements.sql', 'Google Play plan product identifiers are present in the native catalog', (source) =>
+  source.includes("('google_play:crimini.plan.small.monthly', 'google_play', 'crimini.plan.small.monthly'") &&
+  source.includes("('google_play:crimini.plan.medium.monthly', 'google_play', 'crimini.plan.medium.monthly'") &&
+  source.includes("('google_play:crimini.plan.large.monthly', 'google_play', 'crimini.plan.large.monthly'")
 );
 
 const failed = checks.filter((check) => !check.ok);

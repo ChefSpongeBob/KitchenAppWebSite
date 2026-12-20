@@ -14,6 +14,7 @@ import {
 	readStoreBillingPlaceholder,
 	upsertStoreBillingPlaceholder
 } from '#lib/server/storeBilling.ts';
+import { isStoreVerificationConfigured } from '#lib/server/storeVerification.ts';
 import {
 	getSessionCookieDeleteOptions,
 	getSessionCookieName
@@ -81,7 +82,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		throw redirect(303, '/login?error=session');
 	}
 	const storeBillingPlaceholder = await readStoreBillingPlaceholder(locals.DB, locals.businessId);
-	const storeProducts = await readStoreProducts(locals.DB);
+	const env = locals.env ?? ({ DB: locals.DB } as App.RuntimeEnv);
+	const storeProducts = (await readStoreProducts(locals.DB)).filter((product) =>
+		isStoreVerificationConfigured(env, product.store)
+	);
 	const storeEntitlements = await readBusinessEntitlements(locals.DB, locals.businessId);
 	let registeredSensorCount = 0;
 	if (isAppFeatureReleased('temps')) try {

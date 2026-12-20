@@ -1,5 +1,6 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { normalizeStore, readStoreProducts } from '#lib/server/storeBilling.ts';
+import { isStoreVerificationConfigured } from '#lib/server/storeVerification.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { hasBusinessCapability } from '#lib/server/permissions.ts';
 
@@ -20,7 +21,10 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
 
 	try {
 		const store = normalizeStore(url.searchParams.get('store'));
-		const products = await readStoreProducts(locals.DB, store);
+		const env = locals.env ?? ({ DB: locals.DB } as App.RuntimeEnv);
+		const products = (await readStoreProducts(locals.DB, store)).filter((product) =>
+			isStoreVerificationConfigured(env, product.store)
+		);
 		return json(
 			{
 				ok: true,

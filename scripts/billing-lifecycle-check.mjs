@@ -94,7 +94,11 @@ expect('src/lib/server/storeBilling.ts', 'billing lifecycle can update and recon
 );
 
 expect('src/lib/server/storeVerification.ts', 'store verification calls Apple and Google APIs', (source) =>
-  source.includes('api.storekit.itunes.apple.com') &&
+	source.includes('api.storekit.apple.com') &&
+	source.includes('/inApps/v1/subscriptions/') &&
+	source.includes('payload.bundleId !== env.APP_STORE_BUNDLE_ID') &&
+	source.includes('record.status === 4') &&
+	source.includes("state === 'SUBSCRIPTION_STATE_CANCELED'") &&
   source.includes('androidpublisher.googleapis.com') &&
   source.includes('purchases/subscriptionsv2/tokens')
 );
@@ -104,8 +108,9 @@ expect('src/routes/api/billing/app-store-notifications/+server.ts', 'app store n
 );
 
 expect('src/routes/api/billing/app-store-notifications/+server.ts', 'app store notification endpoint processes entitlement lifecycle', (source) =>
-  source.includes('mapAppleStatus') &&
   source.includes('verifyStorePurchase') &&
+  source.includes('!verification.configured') &&
+  source.includes('verification.productId !== transaction.productId') &&
   source.includes('updateStoreEntitlementLifecycle') &&
   source.includes('refreshBusinessBillingState') &&
   source.includes("processed_status = ?")
@@ -116,10 +121,18 @@ expect('src/routes/api/billing/google-play-notifications/+server.ts', 'google pl
 );
 
 expect('src/routes/api/billing/google-play-notifications/+server.ts', 'google play notification endpoint processes entitlement lifecycle', (source) =>
-  source.includes('fallbackGoogleStatus') &&
   source.includes('verifyStorePurchase') &&
+  source.includes('!verification.configured') &&
+  source.includes('verification.productId !== subscription.subscriptionId') &&
   source.includes('updateStoreEntitlementLifecycle') &&
   source.includes('refreshBusinessBillingState')
+);
+
+expect('src/lib/server/storeVerification.ts', 'store API responses must match requested product and Apple transaction identity', (source) =>
+  source.includes('transaction.productId !== args.productId') &&
+  source.includes('transaction.originalTransactionId !== record.originalTransactionId') &&
+  source.includes("const lineItem = payload.lineItems?.find((item) => item.productId === args.productId);") &&
+  !source.includes('?? payload.lineItems?.[0]')
 );
 
 expect('migrations/0081_billing_webhook_lifecycle_indexes.sql', 'billing webhook lifecycle migration adds lookup indexes', (source) =>
@@ -164,7 +177,36 @@ expect('src/routes/api/billing/products/+server.ts', 'billing products API uses 
 );
 
 expect('src/routes/api/billing/native-purchase/+server.ts', 'native purchase retains the standalone receipt verification path', (source) =>
-  !source.includes('product.addon_temp_monitoring === 1 && !product.plan_tier')
+  source.includes('isStoreProductAvailableForSale(product)') &&
+  source.includes("verification.status === 'grace_period'") &&
+  source.includes('status: 409')
+);
+
+expect('src/routes/billing/+page.svelte', 'native restore submits only products currently offered by the active store', (source) =>
+  source.includes('supportedProductIds') &&
+  source.includes('supportedPurchases') &&
+  source.includes('purchase.store === nativeStore')
+);
+
+expect('src/lib/server/storeBilling.ts', 'store catalog sells plans and only released temperature add-ons', (source) =>
+  source.includes('isStoreProductAvailableForSale') &&
+  source.includes("product.entitlement_key === 'addon_temp_monitoring'") &&
+  source.includes("isAppFeatureReleased('temps')")
+);
+
+expect('src/routes/api/billing/products/+server.ts', 'native store catalog hides products until server verification is configured', (source) =>
+  source.includes('isStoreVerificationConfigured(env, product.store)')
+);
+
+expect('src/routes/billing/+page.server.ts', 'billing page hides purchase choices until their store verifier is configured', (source) =>
+  source.includes('isStoreVerificationConfigured(env, product.store)')
+);
+
+expect('src/lib/server/storeBilling.ts', 'pending store purchases reject identifiers already associated with another restaurant', (source) =>
+  source.includes('existing.business_id <> ?') &&
+  source.includes('existing.purchase_token_hash = ?') &&
+  source.includes('existing.original_transaction_id = ?') &&
+  source.includes('existing.latest_transaction_id = ?')
 );
 
 expect('src/lib/server/storeBilling.ts', 'verified standalone entitlement remains available for temperature monitoring', (source) =>

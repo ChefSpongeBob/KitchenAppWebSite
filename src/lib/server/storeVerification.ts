@@ -119,20 +119,27 @@ async function verifyApplePurchase(
 		return { configured: true, verified: false, status: 'pending', error: 'Missing transaction id.' };
 	}
 
-	const baseUrl =
-		String(env.APP_STORE_ENVIRONMENT ?? '').toLowerCase() === 'sandbox'
-			? 'https://api.storekit-sandbox.itunes.apple.com'
-			: 'https://api.storekit.itunes.apple.com';
-	const response = await fetch(`${baseUrl}/inApps/v1/transactions/${encodeURIComponent(transactionId)}`, {
+	const sandbox = String(env.APP_STORE_ENVIRONMENT ?? '').toLowerCase() === 'sandbox';
+	const baseUrl = sandbox ? 'https://api.storekit-sandbox.apple.com' : 'https://api.storekit.apple.com';
+	const response = await fetch(`${baseUrl}/inApps/v1/subscriptions/${encodeURIComponent(transactionId)}`, {
 		headers: { authorization: `Bearer ${await appleToken(env)}` }
 	});
 	const payload = (await response.json().catch(() => ({}))) as {
-		signedTransactionInfo?: string;
+		bundleId?: string;
+		environment?: string;
+		data?: Array<{
+			lastTransactions?: Array<{
+				originalTransactionId?: string;
+				status?: number;
+				signedTransactionInfo?: string;
+				signedRenewalInfo?: string;
+			}>;
+		}>;
 		errorCode?: number;
 		errorMessage?: string;
 	};
 
-	if (!response.ok || !payload.signedTransactionInfo) {
+	if (!response.ok) {
 		return {
 			configured: true,
 			verified: false,
@@ -142,27 +149,99 @@ async function verifyApplePurchase(
 		};
 	}
 
-	const transaction = base64UrlDecodeJson<{
+	const expectedEnvironment = sandbox ? 'sandbox' : 'production';
+	if (
+		payload.bundleId !== env.APP_STORE_BUNDLE_ID ||
+		String(payload.environment ?? '').toLowerCase() !== expectedEnvironment
+	) {
+		return {
+			configured: true,
+			verified: false,
+			status: 'pending',
+			rawPayload: payload,
+			error: 'Apple subscription response did not match the configured app environment.'
+		};
+	}
+
+	const lastTransactions = (payload.data ?? []).flatMap((group) => group.lastTransactions ?? []);
+	const record = lastTransactions.find((item) => {
+		if (args.originalTransactionId) return item.originalTransactionId === args.originalTransactionId;
+		if (!item.signedTransactionInfo) return false;
+		try {
+			const transaction = base64UrlDecodeJson<{ transactionId?: string; originalTransactionId?: string }>(
+				item.signedTransactionInfo.split('.')[1]
+			);
+			return transaction.transactionId === transactionId || transaction.originalTransactionId === transactionId;
+		} catch {
+			return false;
+		}
+	});
+	if (!record?.signedTransactionInfo || !Number.isInteger(record.status) || record.status! < 1 || record.status! > 5) {
+		return {
+			configured: true,
+			verified: false,
+			status: 'pending',
+			rawPayload: payload,
+			error: 'Apple did not return a matching subscription status.'
+		};
+	}
+
+	let transaction: {
 		productId?: string;
 		expiresDate?: number;
 		purchaseDate?: number;
 		transactionId?: string;
 		originalTransactionId?: string;
-		revocationDate?: number;
-	}>(payload.signedTransactionInfo.split('.')[1]);
+	};
+	let renewal: { autoRenewStatus?: number } = {};
+	try {
+		transaction = base64UrlDecodeJson(record.signedTransactionInfo.split('.')[1]);
+		if (record.signedRenewalInfo) renewal = base64UrlDecodeJson(record.signedRenewalInfo.split('.')[1]);
+	} catch {
+		return {
+			configured: true,
+			verified: false,
+			status: 'pending',
+			rawPayload: payload,
+			error: 'Apple returned unreadable subscription data.'
+		};
+	}
+	if (
+		transaction.productId !== args.productId ||
+		transaction.originalTransactionId !== record.originalTransactionId ||
+		(args.originalTransactionId && transaction.originalTransactionId !== args.originalTransactionId)
+	) {
+		return {
+			configured: true,
+			verified: false,
+			status: 'pending',
+			productId: transaction.productId,
+			rawPayload: payload,
+			error: 'Apple subscription identity did not match the requested purchase.'
+		};
+	}
+
 	const expiresAt = transaction.expiresDate ? Math.floor(Number(transaction.expiresDate) / 1000) : null;
-	const now = Math.floor(Date.now() / 1000);
-	const active = !transaction.revocationDate && (!expiresAt || expiresAt > now);
+	const status =
+		record.status === 1
+			? 'active'
+			: record.status === 2
+				? 'expired'
+				: record.status === 3
+					? 'past_due'
+					: record.status === 4
+						? 'grace_period'
+						: 'canceled';
 
 	return {
 		configured: true,
-		verified: transaction.productId === args.productId && active,
-		status: transaction.revocationDate ? 'canceled' : active ? 'active' : 'expired',
+		verified: status === 'active' || status === 'grace_period',
+		status,
 		productId: transaction.productId,
 		currentPeriodStart: transaction.purchaseDate ? Math.floor(Number(transaction.purchaseDate) / 1000) : null,
 		currentPeriodEnd: expiresAt,
-		autoRenewing: true,
-		rawPayload: { apple: payload, transaction }
+		autoRenewing: typeof renewal.autoRenewStatus === 'number' ? renewal.autoRenewStatus === 1 : undefined,
+		rawPayload: { apple: payload, transaction, renewal }
 	};
 }
 
@@ -241,7 +320,12 @@ async function verifyGooglePurchase(
 	);
 	const payload = (await response.json().catch(() => ({}))) as {
 		subscriptionState?: string;
-		lineItems?: Array<{ productId?: string; expiryTime?: string; startTime?: string; autoRenewingPlan?: unknown }>;
+		lineItems?: Array<{
+			productId?: string;
+			expiryTime?: string;
+			startTime?: string;
+			autoRenewingPlan?: { autoRenewEnabled?: boolean };
+		}>;
 		error?: { message?: string };
 	};
 
@@ -255,12 +339,28 @@ async function verifyGooglePurchase(
 		};
 	}
 
-	const lineItem = payload.lineItems?.find((item) => item.productId === args.productId) ?? payload.lineItems?.[0];
+	const lineItem = payload.lineItems?.find((item) => item.productId === args.productId);
+	if (!lineItem) {
+		return {
+			configured: true,
+			verified: false,
+			status: 'pending',
+			productId: payload.lineItems?.[0]?.productId,
+			rawPayload: payload,
+			error: 'Google subscription product did not match the requested purchase.'
+		};
+	}
 	const state = payload.subscriptionState ?? '';
-	const active = state === 'SUBSCRIPTION_STATE_ACTIVE';
+	const startMilliseconds = lineItem.startTime ? Date.parse(lineItem.startTime) : Number.NaN;
+	const currentPeriodStart = Number.isFinite(startMilliseconds) ? Math.floor(startMilliseconds / 1000) : null;
+	const expiryMilliseconds = lineItem.expiryTime ? Date.parse(lineItem.expiryTime) : Number.NaN;
+	const expiresAt = Number.isFinite(expiryMilliseconds) ? Math.floor(expiryMilliseconds / 1000) : null;
+	const now = Math.floor(Date.now() / 1000);
+	const active =
+		state === 'SUBSCRIPTION_STATE_ACTIVE' ||
+		(state === 'SUBSCRIPTION_STATE_CANCELED' && expiresAt !== null && expiresAt > now);
 	const grace = state === 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD';
 	const hold = state === 'SUBSCRIPTION_STATE_ON_HOLD';
-	const expiresAt = lineItem?.expiryTime ? Math.floor(new Date(lineItem.expiryTime).getTime() / 1000) : null;
 
 	if (active || grace) {
 		await acknowledgeGoogleSubscription(env, accessToken, args.productId, args.purchaseToken);
@@ -269,11 +369,20 @@ async function verifyGooglePurchase(
 	return {
 		configured: true,
 		verified: lineItem?.productId === args.productId && (active || grace),
-		status: active ? 'active' : grace ? 'grace_period' : hold ? 'past_due' : 'expired',
+		status:
+			state === 'SUBSCRIPTION_STATE_PENDING'
+				? 'pending'
+				: active
+					? 'active'
+					: grace
+						? 'grace_period'
+						: hold
+						? 'past_due'
+						: 'expired',
 		productId: lineItem?.productId,
-		currentPeriodStart: lineItem?.startTime ? Math.floor(new Date(lineItem.startTime).getTime() / 1000) : null,
+		currentPeriodStart,
 		currentPeriodEnd: expiresAt,
-		autoRenewing: Boolean(lineItem?.autoRenewingPlan),
+		autoRenewing: lineItem?.autoRenewingPlan?.autoRenewEnabled === true,
 		rawPayload: payload
 	};
 }
