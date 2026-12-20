@@ -20,7 +20,7 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'i9-
   import {pdfFile} from './scripts/helpers/test-files.mjs';
   let pause=false,waiting=false;
   export default {async fetch(request,env) {
-    const db=env.DB,url=new URL(request.url),now=Math.floor(Date.now()/1000),key='businesses/a/employee-onboarding/employee/one.pdf';
+    const db=env.DB,url=new URL(request.url),now=Math.floor(Date.now()/1000),key='businesses/a/employee-onboarding/employee/one.pdf',copyKey='businesses/a/employee-onboarding/employee/passport.pdf';
     if(url.pathname==='/setup') {
       await db.batch(${JSON.stringify(schema)}.map(sql=>db.prepare(sql)));
       const q=[];
@@ -31,9 +31,12 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),sourcefile:'i9-
         q.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
       }
       q.push(db.prepare("UPDATE users SET display_name='Example Uploader' WHERE id='uploader'"));
+      q.push(db.prepare("INSERT INTO employee_onboarding_packages(id,business_id,user_id,status,sent_at,updated_at) VALUES('packet-a','a','employee','submitted',?,?)").bind(now,now));
+      q.push(db.prepare("INSERT INTO employee_i9_verifications(id,business_id,user_id,package_id,status,created_at,updated_at) VALUES('verification-a','a','employee','packet-a','verified',?,?)").bind(now,now));
+      q.push(db.prepare("INSERT INTO employee_i9_document_copies(id,business_id,user_id,verification_id,file_url,file_name,uploaded_at,uploaded_by) VALUES('copy-one','a','employee','verification-a',?,'passport.pdf',?,'owner')").bind('/api/documents/media/'+copyKey,now));
       q.push(db.prepare("INSERT INTO employee_compliance_documents(id,business_id,user_id,document_type,status,file_url,file_name,submitted_at,created_at,updated_at) VALUES('one','a','employee','i9_direct','stored',?,'one.pdf',?,?,?)").bind('/api/documents/media/'+key,now,now,now));
       q.push(db.prepare("INSERT INTO employee_sensitive_record_audit(id,business_id,user_id,actor_user_id,action,metadata_json,created_at) VALUES('old','a','employee','owner','employee_i9_direct_uploaded','{}',?)").bind(now));
-      await db.batch(q);await env.DOC_MEDIA.put(key,await pdfFile('one.pdf').arrayBuffer());return new Response('ok');
+      await db.batch(q);await env.DOC_MEDIA.put(key,await pdfFile('one.pdf').arrayBuffer());await env.DOC_MEDIA.put(copyKey,await pdfFile('passport.pdf').arrayBuffer());return new Response('ok');
     }
     if(url.pathname==='/pause'){pause=true;return new Response('ok');}
     if(url.pathname==='/waiting')return Response.json({waiting});
@@ -90,7 +93,7 @@ const call=path=>mf.dispatchFetch('https://fixture.invalid'+path);
 try {
   assert.equal((await call('/setup')).status,200);
   const ok=await call('/export');assert.equal(ok.status,200);assert.equal(ok.headers.get('cache-control'),'private, no-store');
-  const files=unzipSync(new Uint8Array(await ok.arrayBuffer()));assert.ok(files['forms/i9-001.pdf']);assert.match(strFromU8(files['activity.csv']),/employee_i9_direct_uploaded/);
+  const files=unzipSync(new Uint8Array(await ok.arrayBuffer()));assert.ok(files['forms/i9-001.pdf']);assert.ok(files['copies/i9-copy-001.pdf']);assert.match(strFromU8(files['identity-copies.csv']),/copy-one/);assert.match(strFromU8(files['activity.csv']),/employee_i9_direct_uploaded/);
   assert.equal((await call('/export?actor=foreign')).status,404);
   const activity=await call('/export?activity=start');assert.equal(activity.status,200);
   assert.equal(activity.headers.get('cache-control'),'private, no-store');

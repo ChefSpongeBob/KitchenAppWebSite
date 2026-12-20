@@ -15,7 +15,7 @@ export const GET: RequestHandler = async ({ locals, request, params, url }) => {
   }
   const result = await createI9InspectionExport(locals, request, params.id, url.searchParams.get('document'));
   if (result.status !== 200) return new Response(result.status === 413
-    ? 'The archive is too large. Download individual I-9 records and use I-9 activity for the recorded history.'
+    ? 'The archive is too large. Download individual I-9 files and retained copies from Packet records, or download I-9 activity separately.'
     : result.status === 409 ? 'The records or your access changed. Refresh and try again.' : 'I-9 records unavailable.',
     { status: result.status, headers });
   return new Response(new Uint8Array(result.archive).buffer, { headers: { ...headers, 'content-type': 'application/zip',

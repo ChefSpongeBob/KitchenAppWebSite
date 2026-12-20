@@ -6712,8 +6712,9 @@ export async function verifyEmployeeI9(request: Request, locals: App.Locals) {
     outcome = await commitHrFileWrite(db, request, authority, {
     sessionId: locals.sessionId,
       auditId, action: 'employee_i9_physically_verified', targetUserId: packet.user_id, metadata,
+      i9Actor: { env: locals.env },
       condition: `(SELECT proof FROM (${i9FileSnapshotSql})) IS ?`, values: [packageId, businessId, packet.proof],
-      writes: auditId => [...(previous?.statement ? [previous.statement] : []), db.prepare(`INSERT INTO employee_i9_verifications (
+      writes: (auditId, i9Evidence) => [...(previous?.statement ? [previous.statement] : []), db.prepare(`INSERT INTO employee_i9_verifications (
         id, business_id, user_id, package_id, status, examination_method,
         document_selection, photo_matching_document_present, employee_first_day, examined_at,
         verifier_user_id, verifier_name, verifier_title, attested_at,
@@ -6734,9 +6735,9 @@ export async function verifyEmployeeI9(request: Request, locals: App.Locals) {
           SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${hrFileWriteGuard}`)
           .bind(crypto.randomUUID(), businessId, packet.user_id, verificationId, copy.url, copy.name, now, authority.actor, auditId)),
         db.prepare(`INSERT INTO employee_sensitive_record_audit
-          (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at)
-          SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at
-          FROM account_audit_logs WHERE id = ?`).bind(crypto.randomUUID(), auditId)]
+          (id, business_id, user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at, i9_evidence_json)
+          SELECT ?, business_id, target_user_id, actor_user_id, action, ip_hash, user_agent_hash, metadata_json, created_at, ?
+          FROM account_audit_logs WHERE id = ?`).bind(auditId, i9Evidence ?? null, auditId)]
     });
   } catch {
     outcome = 'unavailable';

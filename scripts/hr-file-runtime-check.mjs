@@ -16,6 +16,7 @@ const foreignKey = 'businesses/b/employee-onboarding/foreign/private.pdf';
 const { outputFiles } = await build({
   stdin: { resolveDir: process.cwd(), sourcefile: 'hr-file-runtime.ts', contents: `
     import {updateEmployeeOnboardingTemplateItem,deleteEmployeeOnboardingTemplateItem,verifyEmployeeI9} from './src/lib/server/admin.ts';
+    import {readI9AuditIdentity} from './src/lib/server/i9AuditEvidence.ts';
     import {actions as employeeActions} from './src/routes/admin/users/[id]/+page.server.ts';
     import {GET as media} from './src/routes/api/documents/media/[...key]/+server.ts';
     import {pdfFile} from './scripts/helpers/test-files.mjs';
@@ -29,7 +30,7 @@ const { outputFiles } = await build({
         const statements=[];
         for(const id of ['a','b']) statements.push(db.prepare('INSERT INTO businesses(id,name,slug,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id,id,now,now));
         for(const [id,business,role] of [['owner','a','owner'],['employee','a','staff'],['direct','a','staff'],['manager','a','manager'],['foreign','b','owner']]) {
-          statements.push(db.prepare('INSERT INTO users(id,email,email_normalized,created_at,updated_at) VALUES(?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',now,now));
+          statements.push(db.prepare('INSERT INTO users(id,email,email_normalized,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(id,id+'@example.invalid',id+'@example.invalid',id==='owner'?'Synthetic Owner':id,now,now));
           statements.push(db.prepare('INSERT INTO sessions(id,user_id,session_token_hash,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?)').bind(id+'-session',id,id+'-fixture',now,now,now+3600));
           statements.push(db.prepare('INSERT INTO business_users(business_id,user_id,role,permission_template,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(business,id,role,role==='manager'?'general_manager':role,now,now));
         }
@@ -93,8 +94,18 @@ const { outputFiles } = await build({
         }}} : locals;
         return media({params:{key},locals:mediaLocals,request});
       }
+      if(path==='/retire-owner') {
+        await db.prepare("UPDATE users SET display_name='',email='',email_normalized='deleted:owner',is_active=0,deleted_at=1 WHERE id='owner'").run();
+        return Response.json({ok:true});
+      }
+      if(path==='/verify-identity') {
+        const audit=await db.prepare("SELECT id,action,actor_user_id,metadata_json,created_at,i9_evidence_json FROM employee_sensitive_record_audit WHERE action='employee_i9_physically_verified'").first();
+        return Response.json(await readI9AuditIdentity(locals.env,'a','employee',audit.id,audit.i9_evidence_json,
+          audit.action,audit.actor_user_id,audit.created_at,audit.metadata_json));
+      }
       return Response.json({template:await db.prepare("SELECT title,source_file_url FROM employee_onboarding_template_items WHERE id='template'").first(),
         verification:await db.prepare("SELECT status,verifier_name,completed_i9_file_url FROM employee_i9_verifications WHERE id='verification'").first(),
+        verificationAudit:await db.prepare("SELECT id,action,actor_user_id,metadata_json,created_at,i9_evidence_json FROM employee_sensitive_record_audit WHERE action='employee_i9_physically_verified'").first(),
         copies:(await db.prepare('SELECT COUNT(*) n FROM employee_i9_document_copies').first()).n,
         audits:(await db.prepare('SELECT COUNT(*) n FROM account_audit_logs').first()).n,
         sensitiveAudits:(await db.prepare("SELECT COUNT(*) n FROM employee_sensitive_record_audit WHERE action='employee_i9_physically_verified'").first()).n,
@@ -150,6 +161,7 @@ try {
   const template=await request('/inspect');assert.equal(template.template.title,'Winner');assert.equal(template.objects.length,4);assert.ok(template.objects.includes(templateKey));assert.ok(template.objects.includes(foreignKey));
   assert.equal((await paused('/verify',async()=>{assert.equal((await request('/verify?name=Winner')).success,true);})).status,409);
   const verified=await request('/inspect');assert.equal(verified.verification.verifier_name,'Winner');assert.equal(verified.copies,1);assert.equal(verified.sensitiveAudits,1);assert.equal(verified.audits,2);assert.equal(verified.objects.length,6);assert.ok(verified.objects.includes(i9Key));
+  assert.ok(verified.verificationAudit.i9_evidence_json);assert.doesNotMatch(verified.verificationAudit.i9_evidence_json,/Synthetic Owner|owner@example\.invalid/);
   assert.equal((await paused('/verify',async()=>{await request('/revoke');})).status,409);
   const revoked=await request('/inspect');assert.deepEqual(revoked,verified);await request('/restore');
   assert.equal((await request('/verify?actor=foreign')).status,404);
@@ -169,7 +181,11 @@ try {
   for(const audit of audited.audits){const metadata=JSON.parse(audit.metadata_json);assert.equal(metadata.recordKind,'direct_i9');assert.equal(metadata.recordId,direct.records[0].id);assert.equal(metadata.packageId,null);}
   await request('/alter-direct');assert.equal((await response('/direct-media')).status,503);
   assert.equal((await request('/direct-state')).audits.length,2);
+  await request('/retire-owner');
+  const verifier=await request('/verify-identity');
+  assert.deepEqual([verifier.actorId,verifier.actorName,verifier.actorEmail],['owner','Synthetic Owner','owner@example.invalid']);
   console.log('PASS actual Workers/D1 private media: storage outage returns a private 503 without changing records or granting access');
   console.log('PASS actual Workers/D1/R2 private I-9 media rejects an altered stored object before returning bytes');
   console.log('PASS actual Workers/D1/R2: atomic I-9 rollback, barrier-controlled template/verification races, revoked authority, retained files, scoped deletes and private media denial');
+  console.log('PASS physical I-9 verification preserves encrypted verifier identity after synthetic account retirement');
 } finally {await runtime.dispose();}
