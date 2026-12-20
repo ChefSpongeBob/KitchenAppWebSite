@@ -70,6 +70,8 @@ try {
   for (const businessId of ['a', 'b']) {
     insert('businesses', { id: businessId, name: `Isolated ${businessId}`, slug: businessId,
       plan_tier: 'large', created_at: now, updated_at: now });
+    insert('schedule_departments', { id: `department-${businessId}`, business_id: businessId,
+      name: `Department ${businessId}`, is_active: 1, created_at: now, updated_at: now });
     const users = ['shared'];
     for (let index = 1; index < 40; index++) { const id = `${businessId}-${index}`; user(id); users.push(id); }
     for (const userId of users) insert('business_users', { business_id: businessId, user_id: userId,
@@ -95,6 +97,11 @@ try {
   }
   sqlite.exec('ANALYZE');
   const changesBeforeReads = sqlite.prepare('SELECT total_changes() n').get().n;
+
+  assert.deepEqual(await schedules.loadScheduleDepartments(db, 'a'), ['Department a']);
+  assert.deepEqual(await schedules.loadScheduleDepartments(db, 'b'), ['Department b']);
+  assert.deepEqual(await schedules.loadScheduleDepartments(db), [],
+    'Missing restaurant scope must not return another restaurant\'s departments');
 
   queries.length = 0;
   const personal = await schedules.loadMyWeekSchedule(db, weekStart, 'shared', 'a');

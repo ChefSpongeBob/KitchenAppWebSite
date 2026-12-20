@@ -383,18 +383,18 @@ async function scheduleAllDepartmentAccessFailure(db: DB, locals: App.Locals, bu
 }
 
 async function loadScheduleDepartmentsFromTable(db: DB, businessId?: string | null): Promise<ScheduleDepartment[]> {
-  const businessFilter = businessId ? `AND business_id = ?` : `AND business_id IS NOT NULL`;
+  if (!businessId) return [];
   const rows = await db
     .prepare(
       `
       SELECT name
       FROM schedule_departments
       WHERE is_active = 1
-        ${businessFilter}
+        AND business_id = ?
       ORDER BY sort_order ASC, name ASC
       `
     )
-    .bind(...(businessId ? [businessId] : []))
+    .bind(businessId)
     .all<{ name: string }>();
 
   return (rows.results ?? [])

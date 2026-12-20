@@ -1,5 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import * as lifecycle from 'svelte';
+import * as serverRuntime from 'svelte/internal/server';
 
 const root = process.cwd();
 const checks = [];
@@ -71,6 +76,25 @@ expect('src/routes/admin/+page.svelte', 'chart range is regular when inactive an
     selected.includes('font-weight: var(--weight-bold)') &&
     source.includes("aria-current={data.analytics.windowDays === option.value ? 'true' : undefined}");
 });
+
+try {
+  const path = 'src/lib/components/ui/GuidedSpotlightTour.svelte';
+  const compiled = ts.transpileModule(compile(read(path), { filename: path, generate: 'server' }).js.code,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const exports = {};
+  new Function('exports', 'require', compiled)(exports, name => {
+    if (name === 'svelte') return lifecycle;
+    if (name === 'svelte/internal/server') return serverRuntime;
+    throw new Error(`Unexpected tour dependency: ${name}`);
+  });
+  const output = render(exports.default, { props: {
+    steps: [{ selector: '#target', title: 'First step', description: 'Description' }]
+  } });
+  checks.push({ ok: output.body.includes('First step'), label: 'active first-open tour renders on the server', detail: path });
+} catch (error) {
+  checks.push({ ok: false, label: 'active first-open tour renders on the server',
+    detail: error instanceof Error ? error.message : String(error) });
+}
 
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {

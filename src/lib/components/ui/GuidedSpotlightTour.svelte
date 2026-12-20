@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { createEventDispatcher, onDestroy, onMount, tick } from 'svelte';
+	import { createEventDispatcher, onMount, tick } from 'svelte';
 
 	type GuidedStep = {
 		selector: string;
@@ -140,12 +140,9 @@
 		return () => {
 			window.removeEventListener('resize', handleResize);
 			window.removeEventListener('scroll', handleResize);
+			cancelAnimationFrame(recomputeFrame);
+			if (scrollRecomputeTimer) clearTimeout(scrollRecomputeTimer);
 		};
-	});
-
-	onDestroy(() => {
-		cancelAnimationFrame(recomputeFrame);
-		if (scrollRecomputeTimer) clearTimeout(scrollRecomputeTimer);
 	});
 </script>
 
