@@ -398,6 +398,23 @@ export type AdminCreatorCatalog = {
   orders: string[];
   recipes: string[];
   documents: string[];
+  recipeCountsByCategory: Record<string, number>;
+  documentCountsByCategory: Record<string, number>;
+  recipeTotal: number;
+  documentTotal: number;
+  menuTotal: number;
+};
+
+export type AdminCreatorPage<T> = {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
+export type AdminCreatorAttachmentTarget = {
+  id: string;
+  title: string;
 };
 
 export function requireAdmin(role: string | undefined | null) {
@@ -1217,6 +1234,157 @@ export async function loadAdminRecipes(db: D1, businessId: string) {
   return recipes.results ?? [];
 }
 
+export const ADMIN_CREATOR_PAGE_SIZE = 25;
+
+function creatorSearchText(value: string) {
+  return value.trim().slice(0, 120);
+}
+
+function creatorPageNumber(requested: number, total: number) {
+  const pageCount = Math.max(1, Math.ceil(total / ADMIN_CREATOR_PAGE_SIZE));
+  const safeRequested = Number.isSafeInteger(requested) && requested > 0 ? requested : 1;
+  return Math.min(safeRequested, pageCount);
+}
+
+const MENU_DOCUMENT_SQL = `(
+  LOWER(TRIM(COALESCE(category, ''))) = 'menu'
+  OR LOWER(TRIM(COALESCE(section, ''))) = 'menu'
+  OR LOWER(TRIM(COALESCE(slug, ''))) LIKE 'menu%'
+)`;
+
+export async function loadAdminCreatorRecipePage(
+  db: D1,
+  businessId: string,
+  category: string,
+  search: string,
+  requestedPage: number
+): Promise<AdminCreatorPage<{
+  id: number | string;
+  title: string;
+  category: string;
+  ingredients: string;
+  instructions: string;
+  created_at: number;
+}>> {
+  await ensureTenantSchema(db);
+  const normalizedCategory = normalizeCategoryName(category);
+  if (!normalizedCategory) return { items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE };
+
+  const query = creatorSearchText(search);
+  const count = await db.prepare(`
+    SELECT COUNT(*) AS total
+    FROM recipes
+    WHERE business_id = ?
+      AND LOWER(TRIM(COALESCE(category, ''))) = LOWER(TRIM(?))
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+  `).bind(businessId, normalizedCategory, query, query).first<{ total: number }>();
+  const total = Number(count?.total ?? 0);
+  const page = creatorPageNumber(requestedPage, total);
+  const rows = total ? await db.prepare(`
+    SELECT id, title, category, ingredients, instructions, created_at
+    FROM recipes
+    WHERE business_id = ?
+      AND LOWER(TRIM(COALESCE(category, ''))) = LOWER(TRIM(?))
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+    ORDER BY title COLLATE NOCASE ASC, id ASC
+    LIMIT ? OFFSET ?
+  `).bind(businessId, normalizedCategory, query, query, ADMIN_CREATOR_PAGE_SIZE, (page - 1) * ADMIN_CREATOR_PAGE_SIZE)
+    .all<{
+      id: number | string;
+      title: string;
+      category: string;
+      ingredients: string;
+      instructions: string;
+      created_at: number;
+    }>() : { results: [] };
+
+  return { items: rows.results ?? [], total, page, pageSize: ADMIN_CREATOR_PAGE_SIZE };
+}
+
+export async function loadAdminCreatorDocumentPage(
+  db: D1,
+  businessId: string,
+  kind: 'documents' | 'menus',
+  category: string,
+  search: string,
+  requestedPage: number
+): Promise<AdminCreatorPage<AdminDocument>> {
+  await ensureTenantSchema(db);
+  const normalizedCategory = normalizeCategoryName(category);
+  if (kind === 'documents' && !normalizedCategory) {
+    return { items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE };
+  }
+
+  const query = creatorSearchText(search);
+  const kindCondition = kind === 'menus'
+    ? MENU_DOCUMENT_SQL
+    : `NOT ${MENU_DOCUMENT_SQL} AND LOWER(TRIM(COALESCE(category, ''))) = LOWER(TRIM(?))`;
+  const kindValues = kind === 'menus' ? [] : [normalizedCategory];
+  const count = await db.prepare(`
+    SELECT COUNT(*) AS total
+    FROM documents
+    WHERE business_id = ? AND ${kindCondition}
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+  `).bind(businessId, ...kindValues, query, query).first<{ total: number }>();
+  const total = Number(count?.total ?? 0);
+  const page = creatorPageNumber(requestedPage, total);
+  const rows = total ? await db.prepare(`
+    SELECT id, slug, title, section, category, content, file_url, is_active
+    FROM documents
+    WHERE business_id = ? AND ${kindCondition}
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+    ORDER BY updated_at DESC, title ASC, id ASC
+    LIMIT ? OFFSET ?
+  `).bind(businessId, ...kindValues, query, query, ADMIN_CREATOR_PAGE_SIZE, (page - 1) * ADMIN_CREATOR_PAGE_SIZE)
+    .all<AdminDocument>() : { results: [] };
+
+  return { items: rows.results ?? [], total, page, pageSize: ADMIN_CREATOR_PAGE_SIZE };
+}
+
+export async function searchAdminCreatorAttachmentTargets(
+  db: D1,
+  businessId: string,
+  type: 'recipe' | 'document',
+  category: string,
+  search: string,
+  requestedPage: number
+): Promise<AdminCreatorPage<AdminCreatorAttachmentTarget>> {
+  await ensureTenantSchema(db);
+  const normalizedCategory = normalizeCategoryName(category);
+  if (!normalizedCategory) return { items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE };
+
+  const query = creatorSearchText(search);
+  const table = type === 'recipe' ? 'recipes' : 'documents';
+  const categoryCondition = type === 'recipe'
+    ? `LOWER(TRIM(COALESCE(category, ''))) = LOWER(TRIM(?))`
+    : `NOT ${MENU_DOCUMENT_SQL} AND LOWER(TRIM(COALESCE(category, ''))) = LOWER(TRIM(?))`;
+  const count = await db.prepare(`
+    SELECT COUNT(*) AS total
+    FROM ${table}
+    WHERE business_id = ? AND ${categoryCondition}
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+  `).bind(businessId, normalizedCategory, query, query).first<{ total: number }>();
+  const total = Number(count?.total ?? 0);
+  const page = creatorPageNumber(requestedPage, total);
+  const rows = total ? await db.prepare(`
+    SELECT CAST(id AS TEXT) AS id, title
+    FROM ${table}
+    WHERE business_id = ? AND ${categoryCondition}
+      AND (? = '' OR INSTR(LOWER(COALESCE(title, '')), LOWER(?)) > 0)
+    ORDER BY title COLLATE NOCASE ASC, id ASC
+    LIMIT ? OFFSET ?
+  `).bind(businessId, normalizedCategory, query, query, ADMIN_CREATOR_PAGE_SIZE, (page - 1) * ADMIN_CREATOR_PAGE_SIZE)
+    .all<{ id: string; title: string }>() : { results: [] };
+
+  const prefix = type === 'recipe' ? 'recipe:' : 'document:';
+  return {
+    items: (rows.results ?? []).map((row) => ({ id: prefix + row.id, title: row.title })),
+    total,
+    page,
+    pageSize: ADMIN_CREATOR_PAGE_SIZE
+  };
+}
+
 export async function loadAdminCreatorCatalog(db: D1, businessId: string): Promise<AdminCreatorCatalog> {
   await ensureTenantSchema(db);
   const preplists = new Set<string>();
@@ -1224,6 +1392,11 @@ export async function loadAdminCreatorCatalog(db: D1, businessId: string): Promi
   const orders = new Set<string>();
   const recipes = new Map<string, string>();
   const documents = new Map<string, string>();
+  const recipeCountsByCategory: Record<string, number> = {};
+  const documentCountsByCategory: Record<string, number> = {};
+  let recipeTotal = 0;
+  let documentTotal = 0;
+  let menuTotal = 0;
   const addRecipeCategory = (value: string) => {
     const category = normalizeCategoryName(value);
     if (category) recipes.set(category.toLowerCase(), category);
@@ -1262,20 +1435,57 @@ export async function loadAdminCreatorCatalog(db: D1, businessId: string): Promi
     const recipeRows = await db
       .prepare(
         `
-        SELECT DISTINCT category
+        SELECT MIN(TRIM(COALESCE(category, ''))) AS category, COUNT(*) AS total
         FROM recipes
-        WHERE TRIM(COALESCE(category, '')) != ''
-          AND business_id = ?
+        WHERE business_id = ?
+        GROUP BY LOWER(TRIM(COALESCE(category, '')))
         ORDER BY category ASC
         `
       )
       .bind(businessId)
-      .all<{ category: string }>();
+      .all<{ category: string; total: number }>();
     for (const row of recipeRows.results ?? []) {
-      addRecipeCategory(String(row.category ?? ''));
+      const category = String(row.category ?? '');
+      const total = Number(row.total ?? 0);
+      recipeTotal += total;
+      addRecipeCategory(category);
+      const key = normalizeCategoryName(category).toLowerCase();
+      if (key) recipeCountsByCategory[key] = (recipeCountsByCategory[key] ?? 0) + total;
     }
   } catch {
     // Leave empty when recipe table is unavailable.
+  }
+
+  try {
+    const documentRows = await db.prepare(`
+      SELECT
+        MIN(TRIM(COALESCE(category, ''))) AS category,
+        CASE WHEN
+          LOWER(TRIM(COALESCE(category, ''))) = 'menu'
+          OR LOWER(TRIM(COALESCE(section, ''))) = 'menu'
+          OR LOWER(TRIM(COALESCE(slug, ''))) LIKE 'menu%'
+        THEN 1 ELSE 0 END AS is_menu,
+        COUNT(*) AS total
+      FROM documents
+      WHERE business_id = ?
+      GROUP BY LOWER(TRIM(COALESCE(category, ''))), is_menu
+    `).bind(businessId).all<{ category: string; is_menu: number; total: number }>();
+
+    for (const row of documentRows.results ?? []) {
+      const category = String(row.category ?? '');
+      const total = Number(row.total ?? 0);
+      if (row.is_menu === 1) {
+        menuTotal += total;
+        continue;
+      }
+
+      documentTotal += total;
+      addDocumentCategory(category);
+      const key = normalizeCategoryName(category).toLowerCase();
+      if (key) documentCountsByCategory[key] = (documentCountsByCategory[key] ?? 0) + total;
+    }
+  } catch {
+    // Leave empty when document tables are unavailable.
   }
 
   try {
@@ -1307,7 +1517,12 @@ export async function loadAdminCreatorCatalog(db: D1, businessId: string): Promi
     inventory: Array.from(inventory.values()),
     orders: Array.from(orders.values()),
     recipes: Array.from(recipes.values()).sort((a, b) => a.localeCompare(b)),
-    documents: Array.from(documents.values()).sort((a, b) => a.localeCompare(b))
+    documents: Array.from(documents.values()).sort((a, b) => a.localeCompare(b)),
+    recipeCountsByCategory,
+    documentCountsByCategory,
+    recipeTotal,
+    documentTotal,
+    menuTotal
   };
 }
 

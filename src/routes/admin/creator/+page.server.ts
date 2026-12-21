@@ -14,10 +14,11 @@ import {
   deleteListItem,
   deleteListSection,
   deleteRecipe,
+  ADMIN_CREATOR_PAGE_SIZE,
+  loadAdminCreatorDocumentPage,
   loadAdminCreatorCatalog,
+  loadAdminCreatorRecipePage,
   loadAdminChecklists,
-  loadAdminDocuments,
-  loadAdminRecipes,
   loadAdminSections,
   requireAdmin,
   updateCreatorCategory,
@@ -84,8 +85,27 @@ export const load: PageServerLoad = async ({ locals, url }) => {
         inventory: [],
         orders: [],
         recipes: [],
-        documents: []
+        documents: [],
+        recipeCountsByCategory: {},
+        documentCountsByCategory: {},
+        recipeTotal: 0,
+        documentTotal: 0,
+        menuTotal: 0
       },
+      recipeCategory: '',
+      recipeSearch: '',
+      recipePage: 1,
+      recipePageSize: ADMIN_CREATOR_PAGE_SIZE,
+      recipeTotal: 0,
+      documentCategory: '',
+      documentSearch: '',
+      documentPage: 1,
+      documentPageSize: ADMIN_CREATOR_PAGE_SIZE,
+      documentTotal: 0,
+      menuSearch: '',
+      menuPage: 1,
+      menuPageSize: ADMIN_CREATOR_PAGE_SIZE,
+      menuTotal: 0,
       initialEditorType,
       initialListDomain,
       initialCategoryEditorType,
@@ -95,26 +115,75 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   }
   const businessId = requireBusinessId(locals);
 
-  const [sections, checklists, recipes, documents, creatorCatalog] = await Promise.all([
+  const [sections, checklists, creatorCatalog] = await Promise.all([
     featureAccess.lists ? loadAdminSections(db, businessId) : Promise.resolve({ preplists: [], inventory: [], orders: [] }),
     featureAccess.lists ? loadAdminChecklists(db, businessId) : Promise.resolve([]),
-    featureAccess.recipes ? loadAdminRecipes(db, businessId) : Promise.resolve([]),
-    featureAccess.documents || featureAccess.menus ? loadAdminDocuments(db, businessId) : Promise.resolve([]),
     loadAdminCreatorCatalog(db, businessId)
+  ]);
+
+  const requestedRecipeCategory = url.searchParams.get('recipe_category')?.trim() ?? '';
+  const availableRecipeCategories = featureAccess.recipes ? creatorCatalog.recipes : [];
+  const recipeCategory = availableRecipeCategories.find((category) => category.toLowerCase() === requestedRecipeCategory.toLowerCase())
+    ?? availableRecipeCategories[0]
+    ?? '';
+  const recipeSearch = url.searchParams.get('recipe_search')?.trim().slice(0, 120) ?? '';
+  const requestedRecipePage = Number.parseInt(url.searchParams.get('recipe_page') ?? '1', 10);
+
+  const availableDocumentCategories = featureAccess.documents
+    ? creatorCatalog.documents.filter((category) => documentFeatureKey({ category }) === 'documents')
+    : [];
+  const requestedDocumentCategory = url.searchParams.get('document_category')?.trim() ?? '';
+  const documentCategory = availableDocumentCategories.find((category) => category.toLowerCase() === requestedDocumentCategory.toLowerCase())
+    ?? availableDocumentCategories[0]
+    ?? '';
+  const documentSearch = url.searchParams.get('document_search')?.trim().slice(0, 120) ?? '';
+  const requestedDocumentPage = Number.parseInt(url.searchParams.get('document_page') ?? '1', 10);
+  const menuSearch = url.searchParams.get('menu_search')?.trim().slice(0, 120) ?? '';
+  const requestedMenuPage = Number.parseInt(url.searchParams.get('menu_page') ?? '1', 10);
+
+  const [recipeResult, documentResult, menuResult] = await Promise.all([
+    featureAccess.recipes && initialEditorType === 'recipe' && recipeCategory
+      ? loadAdminCreatorRecipePage(db, businessId, recipeCategory, recipeSearch, requestedRecipePage)
+      : Promise.resolve({ items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE }),
+    featureAccess.documents && initialEditorType === 'document'
+      ? loadAdminCreatorDocumentPage(db, businessId, 'documents', documentCategory, documentSearch, requestedDocumentPage)
+      : Promise.resolve({ items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE }),
+    featureAccess.menus && initialEditorType === 'menu'
+      ? loadAdminCreatorDocumentPage(db, businessId, 'menus', '', menuSearch, requestedMenuPage)
+      : Promise.resolve({ items: [], total: 0, page: 1, pageSize: ADMIN_CREATOR_PAGE_SIZE })
   ]);
 
   return {
     sections,
     checklists,
-    recipes,
-    documents: documents.filter((document) => featureAccess[documentFeatureKey(document)]),
+    recipes: recipeResult.items,
+    documents: initialEditorType === 'menu' ? menuResult.items : documentResult.items,
     creatorCatalog: {
       preplists: featureAccess.lists ? creatorCatalog.preplists : [],
       inventory: featureAccess.lists ? creatorCatalog.inventory : [],
       orders: featureAccess.lists ? creatorCatalog.orders : [],
       recipes: featureAccess.recipes ? creatorCatalog.recipes : [],
-      documents: creatorCatalog.documents.filter((category) => featureAccess[documentFeatureKey({ category })])
+      documents: creatorCatalog.documents.filter((category) => featureAccess[documentFeatureKey({ category })]),
+      recipeCountsByCategory: featureAccess.recipes ? creatorCatalog.recipeCountsByCategory : {},
+      documentCountsByCategory: featureAccess.documents ? creatorCatalog.documentCountsByCategory : {},
+      recipeTotal: featureAccess.recipes ? creatorCatalog.recipeTotal : 0,
+      documentTotal: featureAccess.documents ? creatorCatalog.documentTotal : 0,
+      menuTotal: featureAccess.menus ? creatorCatalog.menuTotal : 0
     },
+    recipeCategory,
+    recipeSearch,
+    recipePage: recipeResult.page,
+    recipePageSize: recipeResult.pageSize,
+    recipeTotal: recipeResult.total,
+    documentCategory,
+    documentSearch,
+    documentPage: documentResult.page,
+    documentPageSize: documentResult.pageSize,
+    documentTotal: documentResult.total,
+    menuSearch,
+    menuPage: menuResult.page,
+    menuPageSize: menuResult.pageSize,
+    menuTotal: menuResult.total,
     initialEditorType,
     initialListDomain,
     initialCategoryEditorType,

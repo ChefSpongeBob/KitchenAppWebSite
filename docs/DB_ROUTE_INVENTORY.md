@@ -1,6 +1,6 @@
 # Crimini DB And Route Inventory
 
-Updated: 2026-12-20 (schema fixture and migration references through 0123; explicit route rows now cover all 90 current non-temperature server modules; table access through shared helpers is conditional where noted and broader older-row reconciliation remains tracked)
+Updated: 2026-12-21 (schema fixture and migration references through 0123; explicit route rows cover all 92 current non-temperature server modules, including the Creator attachment-target search endpoint; no schema change)
 
 This file is the working map for DB table names, column names, and the code paths that reference them. It is intentionally schema-first so future DB calls use actual column names instead of guessed names.
 
@@ -227,6 +227,7 @@ Defined in `src/lib/auth/routeCapabilities.ts` and enforced in `src/hooks.server
 - `/admin/business-registry` -> `src/routes/admin/business-registry/+page.server.ts` -> `businesses` (select/update registry)
 - `/admin/feature-matrix` -> `src/routes/admin/feature-matrix/+page.server.ts`, `src/lib/server/appFeatures.ts` -> `app_feature_flags`, `app_feature_flags_business` (global feature definitions and tenant overrides; read/write)
 - `/admin/creator` -> `src/routes/admin/creator/+page.server.ts` -> `documents` (reference), `recipes` (reference)
+- `/admin/creator/attachment-targets` -> `src/routes/admin/creator/attachment-targets/+server.ts`, `src/lib/server/admin.ts` -> `documents` (select id/title, non-menu only), `recipes` (select id/title); admin, active-business and feature gates apply
 - `/admin/creator/+page.svelte` -> `src/routes/admin/creator/+page.svelte` -> `documents` (reference), `recipes` (reference)
 - `/admin/onboarding` -> `src/routes/admin/onboarding/+page.server.ts`, `src/lib/server/admin.ts`, `src/lib/server/business.ts`, `src/lib/server/hrFileWrites.ts` -> `business_invites`, `business_position_permissions`, `business_positions`, `business_users`, `users`, `schedule_departments`, `employee_role_permissions`, `employee_profiles`, `employee_employment_records`, `employee_onboarding_packages`, `employee_onboarding_items`, `employee_onboarding_template_items`, `employee_onboarding_sensitive_snapshots`, `employee_compliance_requirements`, `employee_compliance_documents`, `employee_sensitive_record_vault`, `employee_sensitive_record_audit`, `employee_i9_verifications`, `employee_i9_document_copies`, `employee_onboarding_revisions`, `employee_document_access_audit`, `account_audit_logs`, `documents`, `privacy_record_holds`, `document_media_cleanup_retries`, `operational_events` (conditional by view/action; tenant-bound)
 - `/admin/onboarding/+page.svelte` -> `src/routes/admin/onboarding/+page.svelte` -> `schedule_departments` (reference), `users` (reference)

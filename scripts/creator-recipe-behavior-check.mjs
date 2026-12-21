@@ -20,15 +20,15 @@ function component(source, dependencies = {}) {
 }
 
 const source = readFileSync('src/routes/admin/creator/+page.svelte', 'utf8');
-assert.match(source, /\{@const items = data\.recipes\.filter\(/,
-  'Category rows must depend directly on refreshed recipes, not only a helper call with unchanged category text');
+assert.match(source, /\{#each data\.recipes as recipe\}/,
+  'Recipe content should render only the server-loaded recipe page');
 const empty = { __esModule: true, default() {} };
 const creator = component(source, {
   '#lib/components/ui/Layout.svelte': component('<slot />'),
   '#lib/components/ui/PageHeader.svelte': empty,
   '#lib/components/ui/ManagerSectionNav.svelte': empty,
   '$app/forms': { applyAction() {}, enhance() {} },
-  '$app/navigation': { invalidateAll() {} },
+  '$app/navigation': { invalidateAll() {}, goto() {} },
   '#lib/client/toasts.ts': { pushToast() {} },
   svelte: { async tick() {} }
 });
@@ -43,7 +43,7 @@ function insert(table, row) {
 }
 const locals = businessId => ({ DB: test.db, userId: 'owner-' + businessId, userRole: 'admin', businessId,
   businessRole: 'owner', businessPermissionTemplate: 'owner' });
-const page = businessId => route.load({ locals: locals(businessId), url: new URL('https://criminiops.com/admin/creator?editor=recipe') });
+const page = businessId => route.load({ locals: locals(businessId), url: new URL('https://criminiops.com/admin/creator?editor=recipe&recipe_category=Kitchen') });
 const submit = (businessId, fields) => route.actions.create_recipe({ locals: locals(businessId),
   request: formRequest(fields, '/admin/creator?/create_recipe') });
 try {
@@ -70,8 +70,9 @@ try {
   assert.equal(/\bopen(?:[\s=>])/.test(composer), false, 'Recipe form remains collapsed by default');
   assert.equal((markup.match(/action="\?\/create_recipe"/g) ?? []).length, 1, 'One shared creation form, not a form per category');
   assert.ok(markup.indexOf('id="recipe-create-editor"') < markup.indexOf('class="entity '), 'Add Recipe appears before the category list');
-  assert.match(markup, /name="category"/);
-  assert.equal((markup.match(/aria-controls="recipe-create-editor"/g) ?? []).length, 2);
+  assert.match(markup, /name="recipe_category"/, 'Recipe category selection must not load all category bodies');
+  assert.match(markup, /name="recipe_search"/, 'Recipe title search is available');
+  assert.equal((markup.match(/aria-controls="recipe-create-editor"/g) ?? []).length, 1);
   const fields = { title: 'Soup (daily)', category: 'Kitchen', ingredients: 'Carrots\nStock', instructions: 'Simmer, then serve.' };
   assert.equal((await submit('recipe-a', fields)).success, true);
   assert.equal((await submit('recipe-b', { ...fields, title: 'Other restaurant recipe' })).success, true);
@@ -81,7 +82,9 @@ try {
   assert.equal(after.recipes[0].title, fields.title);
   assert.equal(after.recipes[0].ingredients, fields.ingredients);
   assert.equal(after.recipes[0].instructions, fields.instructions);
-  assert.match(screen(after), />1 recipe</);
+  assert.equal(after.creatorCatalog.recipeCountsByCategory.kitchen, 1);
+  assert.equal(after.recipeTotal, 1);
+  assert.match(screen(after), /1 recipe/);
   assert.doesNotMatch(screen(after), /Other restaurant recipe/);
   const failed = await submit('recipe-a', { ...fields, instructions: '' });
   assert.equal(failed.status, 400);
@@ -90,5 +93,5 @@ try {
     request: formRequest(fields, '/admin/creator?/create_recipe') }), error => error.status === 403);
   assert.equal((await page('recipe-a')).recipes.length, 1);
   assert.deepEqual(test.sqlite.prepare('PRAGMA foreign_key_check').all(), []);
-  console.log('PASS creator recipe: discoverable single collapsed form, category shortcuts/empty state, unchanged real save fields, refreshed counts, tenant isolation and feature/validation denial');
+  console.log('PASS creator recipe: discoverable single collapsed form, searchable categories, unchanged save fields, refreshed counts, tenant isolation and feature/validation denial');
 } finally { test.close(); }

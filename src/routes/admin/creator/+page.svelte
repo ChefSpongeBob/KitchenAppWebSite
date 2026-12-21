@@ -3,7 +3,7 @@
   import PageHeader from '#lib/components/ui/PageHeader.svelte';
   import ManagerSectionNav from '#lib/components/ui/ManagerSectionNav.svelte';
   import { applyAction, enhance } from '$app/forms';
-  import { invalidateAll } from '$app/navigation';
+  import { goto, invalidateAll } from '$app/navigation';
   import { pushToast } from '#lib/client/toasts.ts';
   import type { SubmitFunction } from '$app/forms';
   import { tick } from 'svelte';
@@ -14,7 +14,15 @@
     orders: string[];
     recipes: string[];
     documents: string[];
+    recipeCountsByCategory: Record<string, number>;
+    documentCountsByCategory: Record<string, number>;
+    recipeTotal: number;
+    documentTotal: number;
+    menuTotal: number;
   };
+
+  type AttachmentTarget = { id: string; title: string };
+  type AttachmentTargetPage = { items: AttachmentTarget[]; total: number; page: number; pageSize: number };
 
   type ListDomain = 'preplists' | 'checklists' | 'inventory' | 'orders';
   type CategoryListDomain = Exclude<ListDomain, 'checklists'>;
@@ -101,6 +109,20 @@
     recipes: RecipeRow[];
     documents: DocumentRow[];
     creatorCatalog: CreatorCatalog;
+    recipeCategory: string;
+    recipeSearch: string;
+    recipePage: number;
+    recipePageSize: number;
+    recipeTotal: number;
+    documentCategory: string;
+    documentSearch: string;
+    documentPage: number;
+    documentPageSize: number;
+    documentTotal: number;
+    menuSearch: string;
+    menuPage: number;
+    menuPageSize: number;
+    menuTotal: number;
     initialEditorType: EditorType;
     initialListDomain: ListDomain;
     initialCategoryEditorType: CategoryEditorType;
@@ -116,8 +138,13 @@
   let lastAppliedRouteSelection = '';
   let recipeComposer: HTMLDetailsElement;
   let recipeTitleInput: HTMLInputElement;
-  let newRecipeCategory = data.creatorCatalog.recipes.length === 1 ? data.creatorCatalog.recipes[0] : '';
+  let newRecipeCategory = data.recipeCategory || (data.creatorCatalog.recipes.length === 1 ? data.creatorCatalog.recipes[0] : '');
   let attachmentDrafts: Record<string, { targetType: 'recipe' | 'document'; category: string; targetId: string }> = {};
+  let attachmentLookupPages: Record<string, AttachmentTargetPage> = {};
+  let attachmentLookupSearch: Record<string, string> = {};
+  let attachmentLookupErrors: Record<string, string> = {};
+  let attachmentLookupLoading: Record<string, boolean> = {};
+  let attachmentLookupRequestIds: Record<string, number> = {};
   let reverseAttachmentDrafts: Record<string, { domain: ListDomain; category: string; sourceRef: string }> = {};
 
   function normalizeKey(value: string) {
@@ -152,21 +179,11 @@
       .trim()
       .replace(/\b\w/g, (char) => char.toUpperCase());
 
-  function recipesByCategory(category: string) {
-    const key = normalizeKey(category);
-    return data.recipes.filter((recipe) => normalizeKey(recipe.category) === key);
-  }
-
   async function addRecipeInCategory(category: string) {
     newRecipeCategory = category;
     recipeComposer.open = true;
     await tick();
     recipeTitleInput.focus();
-  }
-
-  function documentsByCategory(category: string) {
-    const key = normalizeKey(category);
-    return data.documents.filter((document) => normalizeKey(document.category) === key && !isMenuDocument(document));
   }
 
   function attachmentTargetLabel(type: 'recipe' | 'document') {
@@ -175,6 +192,10 @@
 
   function attachmentDraftKey(sourceType: 'list_item' | 'checklist_item', itemId: string) {
     return `${sourceType}:${itemId}`;
+  }
+
+  function attachmentLookupKey(sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    return attachmentDraftKey(sourceType, itemId);
   }
 
   function attachmentDraft(sourceType: 'list_item' | 'checklist_item', itemId: string) {
@@ -206,6 +227,10 @@
         targetId: patch.targetId ?? ''
       }
     };
+    if (patch.targetType || patch.category) {
+      attachmentLookupSearch = { ...attachmentLookupSearch, [key]: '' };
+      void loadAttachmentTargets(sourceType, itemId, { targetType: nextType, category: nextCategory, search: '', page: 1 });
+    }
   }
 
   function attachmentCategoryOptions(sourceType: 'list_item' | 'checklist_item', itemId: string) {
@@ -214,10 +239,106 @@
   }
 
   function attachmentTargetOptions(sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    return attachmentLookupPages[attachmentLookupKey(sourceType, itemId)]?.items ?? [];
+  }
+
+  async function loadAttachmentTargets(
+    sourceType: 'list_item' | 'checklist_item',
+    itemId: string,
+    options: { targetType?: 'recipe' | 'document'; category?: string; search?: string; page?: number } = {}
+  ) {
+    const key = attachmentLookupKey(sourceType, itemId);
     const draft = attachmentDraft(sourceType, itemId);
-    return draft.targetType === 'recipe'
-      ? recipesByCategory(draft.category).map((recipe) => ({ id: `recipe:${recipe.id}`, title: recipe.title }))
-      : documentsByCategory(draft.category).map((document) => ({ id: `document:${document.id}`, title: document.title }));
+    const targetType = options.targetType ?? draft.targetType;
+    const category = options.category ?? draft.category;
+    const search = options.search ?? attachmentLookupSearch[key] ?? '';
+    const page = options.page ?? 1;
+    const requestId = (attachmentLookupRequestIds[key] ?? 0) + 1;
+    attachmentLookupRequestIds = { ...attachmentLookupRequestIds, [key]: requestId };
+    attachmentLookupLoading = { ...attachmentLookupLoading, [key]: true };
+    attachmentLookupErrors = { ...attachmentLookupErrors, [key]: '' };
+
+    if (!category) {
+      attachmentLookupPages = { ...attachmentLookupPages, [key]: { items: [], total: 0, page: 1, pageSize: 25 } };
+      attachmentLookupLoading = { ...attachmentLookupLoading, [key]: false };
+      return;
+    }
+
+    const params = new URLSearchParams({ type: targetType, category, q: search, page: String(page) });
+    try {
+      const response = await fetch(`/admin/creator/attachment-targets?${params}`, {
+        headers: { accept: 'application/json' },
+        credentials: 'same-origin'
+      });
+      if (!response.ok) throw new Error('Could not load matching items.');
+      const result = await response.json() as AttachmentTargetPage;
+      if (attachmentLookupRequestIds[key] !== requestId) return;
+      attachmentLookupPages = { ...attachmentLookupPages, [key]: result };
+    } catch {
+      if (attachmentLookupRequestIds[key] !== requestId) return;
+      attachmentLookupErrors = { ...attachmentLookupErrors, [key]: 'Could not load matching items. Try again.' };
+    } finally {
+      if (attachmentLookupRequestIds[key] === requestId) {
+        attachmentLookupLoading = { ...attachmentLookupLoading, [key]: false };
+      }
+    }
+  }
+
+  function setAttachmentSearch(sourceType: 'list_item' | 'checklist_item', itemId: string, value: string) {
+    const key = attachmentLookupKey(sourceType, itemId);
+    attachmentLookupSearch = { ...attachmentLookupSearch, [key]: value };
+  }
+
+  function searchAttachmentTargets(sourceType: 'list_item' | 'checklist_item', itemId: string, page = 1) {
+    const key = attachmentLookupKey(sourceType, itemId);
+    void loadAttachmentTargets(sourceType, itemId, { search: attachmentLookupSearch[key] ?? '', page });
+  }
+
+  function attachmentLookupPage(sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    return attachmentLookupPages[attachmentLookupKey(sourceType, itemId)];
+  }
+
+  function attachmentLookupError(sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    return attachmentLookupErrors[attachmentLookupKey(sourceType, itemId)] ?? '';
+  }
+
+  function attachmentLookupIsLoading(sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    return attachmentLookupLoading[attachmentLookupKey(sourceType, itemId)] ?? false;
+  }
+
+  function openAttachmentLookup(event: Event, sourceType: 'list_item' | 'checklist_item', itemId: string) {
+    const details = event.currentTarget as HTMLDetailsElement;
+    if (details.open && !attachmentLookupPage(sourceType, itemId)) {
+      void loadAttachmentTargets(sourceType, itemId);
+    }
+  }
+
+  function switchEditor(nextEditor: EditorType) {
+    const params = new URLSearchParams({ editor: nextEditor });
+    if (nextEditor === 'category') params.set('type', categoryEditorType);
+    if (nextEditor === 'list') params.set('domain', listDomain);
+    void goto(`/admin/creator?${params}`);
+  }
+
+  function creatorPageHref(kind: 'recipe' | 'document' | 'menu', page: number) {
+    const params = new URLSearchParams({ editor: kind });
+    if (kind === 'recipe') {
+      params.set('recipe_category', data.recipeCategory);
+      params.set('recipe_search', data.recipeSearch);
+      params.set('recipe_page', String(page));
+    } else if (kind === 'document') {
+      params.set('document_category', data.documentCategory);
+      params.set('document_search', data.documentSearch);
+      params.set('document_page', String(page));
+    } else {
+      params.set('menu_search', data.menuSearch);
+      params.set('menu_page', String(page));
+    }
+    return `/admin/creator?${params}`;
+  }
+
+  function categoryCount(counts: Record<string, number>, category: string) {
+    return counts[normalizeKey(category)] ?? 0;
   }
 
   function reverseDraftKey(targetType: 'recipe' | 'document', targetId: number | string) {
@@ -273,14 +394,6 @@
     return (section?.items ?? []).map((item) => ({ id: `list_item:${item.id}`, title: item.content }));
   }
 
-  function isMenuDocument(document: DocumentRow) {
-    return (
-      normalizeKey(document.category) === 'menu' ||
-      normalizeKey(document.section) === 'menu' ||
-      normalizeKey(document.slug).startsWith('menu')
-    );
-  }
-
   $: listSections = [
     ...data.sections.preplists,
     ...data.sections.inventory,
@@ -295,13 +408,13 @@
       section
     })) satisfies ChecklistCategory[];
   $: documentCategories = data.creatorCatalog.documents.filter((category) => normalizeKey(category) !== 'menu');
-  $: menuDocuments = data.documents.filter(isMenuDocument);
   $: filteredCategoryListSections = data.sections[categoryListDomain];
-  $: routeSelectionToken = `${data.initialEditorType}:${data.initialListDomain}:${data.initialCategoryEditorType}`;
+  $: routeSelectionToken = `${data.initialEditorType}:${data.initialListDomain}:${data.initialCategoryEditorType}:${data.recipeCategory}:${data.documentCategory}`;
   $: if (routeSelectionToken !== lastAppliedRouteSelection) {
     editorType = data.initialEditorType;
     listDomain = data.initialListDomain;
     categoryEditorType = data.initialCategoryEditorType;
+    newRecipeCategory = data.recipeCategory || data.creatorCatalog.recipes[0] || '';
     lastAppliedRouteSelection = routeSelectionToken;
   }
   $: listCategoryCount =
@@ -382,9 +495,9 @@
       <div class="creator-counts" aria-label="Content totals">
         <div><span>Lists</span><strong>{listCategoryCount}</strong></div>
         <div><span>Items</span><strong>{listItemCount}</strong></div>
-        <div><span>Recipes</span><strong>{data.recipes.length}</strong></div>
-        <div><span>Docs</span><strong>{data.documents.length - menuDocuments.length}</strong></div>
-        <div><span>Menus</span><strong>{menuDocuments.length}</strong></div>
+        <div><span>Recipes</span><strong>{data.creatorCatalog.recipeTotal}</strong></div>
+        <div><span>Docs</span><strong>{data.creatorCatalog.documentTotal}</strong></div>
+        <div><span>Menus</span><strong>{data.creatorCatalog.menuTotal}</strong></div>
       </div>
     </section>
 
@@ -392,7 +505,7 @@
       <div class="header-controls">
         <label>
           <span>Editor</span>
-          <select bind:value={editorType}>
+          <select bind:value={editorType} on:change={(event) => switchEditor((event.currentTarget as HTMLSelectElement).value as EditorType)}>
             {#if data.availableCategoryEditors.length}<option value="category">Categories</option>{/if}
             {#if data.availableEditors.includes('list')}<option value="list">Lists</option>{/if}
             {#if data.availableEditors.includes('recipe')}<option value="recipe">Recipes</option>{/if}
@@ -561,6 +674,7 @@
                             <div class="entity-items nested">
                               {#each category.section.items as item}
                                 {@const draft = attachmentDraft('checklist_item', item.id)}
+                                {@const targetPage = attachmentLookupPage('checklist_item', item.id)}
                                 <div class="entity-item compact">
                                   <form method="POST" action="?/update_checklist_item" use:enhance={withFeedback} class="inline-form">
                                     <input type="hidden" name="id" value={item.id} />
@@ -571,7 +685,7 @@
                                     <input type="hidden" name="id" value={item.id} />
                                     <button type="submit" class="danger">Delete</button>
                                   </form>
-                                  <details class="attach-editor">
+                                  <details class="attach-editor" on:toggle={(event) => openAttachmentLookup(event, 'checklist_item', item.id)}>
                                     <summary>Attach Recipe/Doc</summary>
                                     <form method="POST" action="?/create_item_attachment" use:enhance={withFeedback} class="attach-form">
                                       <input type="hidden" name="source_type" value="checklist_item" />
@@ -598,12 +712,36 @@
                                           <option value={category} selected={draft.category === category}>{category}</option>
                                         {/each}
                                       </select>
+                                      <div class="attachment-find">
+                                        <input
+                                          type="search"
+                                          aria-label="Search attachment items"
+                                          value={attachmentLookupSearch[attachmentLookupKey('checklist_item', item.id)] ?? ''}
+                                          on:input={(event) => setAttachmentSearch('checklist_item', item.id, (event.currentTarget as HTMLInputElement).value)}
+                                          on:keydown={(event) => {
+                                            if (event.key === 'Enter') {
+                                              event.preventDefault();
+                                              searchAttachmentTargets('checklist_item', item.id);
+                                            }
+                                          }}
+                                        />
+                                        <button type="button" on:click={() => searchAttachmentTargets('checklist_item', item.id)}>Find</button>
+                                      </div>
+                                      {#if attachmentLookupIsLoading('checklist_item', item.id)}<span class="attachment-lookup-status" aria-live="polite">Searching...</span>{/if}
+                                      {#if attachmentLookupError('checklist_item', item.id)}<span class="attachment-lookup-error" role="alert">{attachmentLookupError('checklist_item', item.id)}</span>{/if}
                                       <select name="target_ref" required>
                                         <option value="">Choose item</option>
                                         {#each attachmentTargetOptions('checklist_item', item.id) as target}
                                           <option value={target.id} selected={draft.targetId === target.id}>{target.title}</option>
                                         {/each}
                                       </select>
+                                      {#if targetPage}
+                                        <div class="attachment-page-controls" aria-live="polite">
+                                          <span>{targetPage.total} matching item{targetPage.total === 1 ? '' : 's'} - page {targetPage.page} of {Math.max(1, Math.ceil(targetPage.total / targetPage.pageSize))}</span>
+                                          <button type="button" disabled={targetPage.page <= 1} on:click={() => searchAttachmentTargets('checklist_item', item.id, targetPage.page - 1)}>Previous</button>
+                                          <button type="button" disabled={targetPage.page * targetPage.pageSize >= targetPage.total} on:click={() => searchAttachmentTargets('checklist_item', item.id, targetPage.page + 1)}>Next</button>
+                                        </div>
+                                      {/if}
                                       <button type="submit">Save</button>
                                     </form>
                                     {#if item.attachments?.length}
@@ -691,6 +829,7 @@
                       {:else}
                         {#each section.items as item}
                           {@const draft = attachmentDraft('list_item', item.id)}
+                          {@const targetPage = attachmentLookupPage('list_item', item.id)}
                           <div class="entity-item">
                             <form method="POST" action="?/update_list_item" use:enhance={withFeedback} class="inline-form">
                               <input type="hidden" name="id" value={item.id} />
@@ -703,7 +842,7 @@
                               <input type="hidden" name="id" value={item.id} />
                               <button type="submit" class="danger">Delete</button>
                             </form>
-                            <details class="attach-editor">
+                            <details class="attach-editor" on:toggle={(event) => openAttachmentLookup(event, 'list_item', item.id)}>
                               <summary>Attach Recipe/Doc</summary>
                               <form method="POST" action="?/create_item_attachment" use:enhance={withFeedback} class="attach-form">
                                 <input type="hidden" name="source_type" value="list_item" />
@@ -730,12 +869,36 @@
                                     <option value={category} selected={draft.category === category}>{category}</option>
                                   {/each}
                                 </select>
+                                <div class="attachment-find">
+                                  <input
+                                    type="search"
+                                    aria-label="Search attachment items"
+                                    value={attachmentLookupSearch[attachmentLookupKey('list_item', item.id)] ?? ''}
+                                    on:input={(event) => setAttachmentSearch('list_item', item.id, (event.currentTarget as HTMLInputElement).value)}
+                                    on:keydown={(event) => {
+                                      if (event.key === 'Enter') {
+                                        event.preventDefault();
+                                        searchAttachmentTargets('list_item', item.id);
+                                      }
+                                    }}
+                                  />
+                                  <button type="button" on:click={() => searchAttachmentTargets('list_item', item.id)}>Find</button>
+                                </div>
+                                {#if attachmentLookupIsLoading('list_item', item.id)}<span class="attachment-lookup-status" aria-live="polite">Searching...</span>{/if}
+                                {#if attachmentLookupError('list_item', item.id)}<span class="attachment-lookup-error" role="alert">{attachmentLookupError('list_item', item.id)}</span>{/if}
                                 <select name="target_ref" required>
                                   <option value="">Choose item</option>
                                   {#each attachmentTargetOptions('list_item', item.id) as target}
                                     <option value={target.id} selected={draft.targetId === target.id}>{target.title}</option>
                                   {/each}
                                 </select>
+                                {#if targetPage}
+                                  <div class="attachment-page-controls" aria-live="polite">
+                                    <span>{targetPage.total} matching item{targetPage.total === 1 ? '' : 's'} - page {targetPage.page} of {Math.max(1, Math.ceil(targetPage.total / targetPage.pageSize))}</span>
+                                    <button type="button" disabled={targetPage.page <= 1} on:click={() => searchAttachmentTargets('list_item', item.id, targetPage.page - 1)}>Previous</button>
+                                    <button type="button" disabled={targetPage.page * targetPage.pageSize >= targetPage.total} on:click={() => searchAttachmentTargets('list_item', item.id, targetPage.page + 1)}>Next</button>
+                                  </div>
+                                {/if}
                                 <button type="submit">Save</button>
                               </form>
                               {#if item.attachments?.length}
@@ -809,48 +972,63 @@
                 <button type="submit">Save Recipe</button>
               </form>
             </details>
-            <div class="stack">
-              {#each data.creatorCatalog.recipes as category}
-                {@const items = data.recipes.filter((recipe) => normalizeKey(recipe.category) === normalizeKey(category))}
-                <details class="entity">
-                  <summary>
-                    <span class="summary-title">
-                      <span class="material-icons" aria-hidden="true">{editorIcon('recipe')}</span>
-                      <strong>{category}</strong>
-                    </span>
-                    <small class="count-pill">{items.length} recipe{items.length === 1 ? '' : 's'}</small>
-                  </summary>
-                  <div class="entity-body">
-                    <button type="button" class="recipe-shortcut" aria-controls="recipe-create-editor" on:click={() => addRecipeInCategory(category)}>Add Recipe</button>
-                    <div class="category-context">
-                      <span class="material-icons" aria-hidden="true">restaurant_menu</span>
-                      <span>Editing recipes in {category}</span>
-                    </div>
-                    <div class="category-tools">
-                      <form method="POST" action="?/update_creator_category" use:enhance={withFeedback} class="inline-form">
-                        <input type="hidden" name="editor_type" value="recipe" />
-                        <input type="hidden" name="previous_category" value={category} />
-                        <input name="next_category" value={category} required />
-                        <button type="submit">Rename Category</button>
-                      </form>
-                      <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
-                        <input type="hidden" name="editor_type" value="recipe" />
-                        <input type="hidden" name="category" value={category} />
-                        <button type="submit" class="danger">Delete Category</button>
-                      </form>
-                      <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
-                        <input type="hidden" name="editor_type" value="recipe" />
-                        <input type="hidden" name="category" value={category} />
-                        <input type="hidden" name="delete_with_content" value="1" />
-                        <button type="submit" class="danger">Delete Category + Content</button>
-                      </form>
-                    </div>
+            <form method="GET" action="/admin/creator" class="creator-filter">
+              <input type="hidden" name="editor" value="recipe" />
+              <label>
+                <span>Category</span>
+                <select name="recipe_category">
+                  {#each data.creatorCatalog.recipes as category}
+                    <option value={category} selected={normalizeKey(data.recipeCategory) === normalizeKey(category)}>{category} ({categoryCount(data.creatorCatalog.recipeCountsByCategory, category)})</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="creator-search">
+                <span>Search recipes</span>
+                <input name="recipe_search" value={data.recipeSearch} maxlength="120" />
+              </label>
+              <button type="submit">Search</button>
+            </form>
+            {@const category = data.recipeCategory}
+            {@const total = categoryCount(data.creatorCatalog.recipeCountsByCategory, category)}
+            <div class="entity">
+              <div class="selected-category-heading">
+                <span class="summary-title">
+                  <span class="material-icons" aria-hidden="true">{editorIcon('recipe')}</span>
+                  <strong>{category}</strong>
+                </span>
+                <small class="count-pill">{total} recipe{total === 1 ? '' : 's'}</small>
+              </div>
+              <div class="entity-body">
+                <button type="button" class="recipe-shortcut" aria-controls="recipe-create-editor" on:click={() => addRecipeInCategory(category)}>Add Recipe</button>
+                <div class="category-context">
+                  <span class="material-icons" aria-hidden="true">restaurant_menu</span>
+                  <span>Editing recipes in {category}</span>
+                </div>
+                <div class="category-tools">
+                  <form method="POST" action="?/update_creator_category" use:enhance={withFeedback} class="inline-form">
+                    <input type="hidden" name="editor_type" value="recipe" />
+                    <input type="hidden" name="previous_category" value={category} />
+                    <input name="next_category" value={category} required />
+                    <button type="submit">Rename Category</button>
+                  </form>
+                  <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
+                    <input type="hidden" name="editor_type" value="recipe" />
+                    <input type="hidden" name="category" value={category} />
+                    <button type="submit" class="danger">Delete Category</button>
+                  </form>
+                  <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
+                    <input type="hidden" name="editor_type" value="recipe" />
+                    <input type="hidden" name="category" value={category} />
+                    <input type="hidden" name="delete_with_content" value="1" />
+                    <button type="submit" class="danger">Delete Category + Content</button>
+                  </form>
+                </div>
 
-                    <div class="entity-items">
-                      {#if items.length === 0}
-                        <p class="empty">No recipes yet.</p>
-                      {:else}
-                        {#each items as recipe}
+                <div class="entity-items">
+                  {#if data.recipes.length === 0}
+                    <p class="empty">{data.recipeSearch ? 'No matching recipes.' : 'No recipes yet.'}</p>
+                  {:else}
+                    {#each data.recipes as recipe}
                           {@const reverseDraft = reverseAttachmentDraft('recipe', recipe.id)}
                           <div class="entity-item">
                             <details>
@@ -906,12 +1084,17 @@
                               </form>
                             </details>
                           </div>
-                        {/each}
-                      {/if}
-                    </div>
+                    {/each}
+                  {/if}
+                </div>
+                <nav class="creator-pagination" aria-label="Recipe pages">
+                  <span>Showing {data.recipeTotal === 0 ? 0 : (data.recipePage - 1) * data.recipePageSize + 1}-{Math.min(data.recipePage * data.recipePageSize, data.recipeTotal)} of {data.recipeTotal}</span>
+                  <div>
+                    {#if data.recipePage > 1}<a href={creatorPageHref('recipe', data.recipePage - 1)}>Previous</a>{/if}
+                    {#if data.recipePage * data.recipePageSize < data.recipeTotal}<a href={creatorPageHref('recipe', data.recipePage + 1)}>Next</a>{/if}
                   </div>
-                </details>
-              {/each}
+                </nav>
+              </div>
             </div>
           {/if}
         {:else if editorType === 'document'}
@@ -921,67 +1104,82 @@
               <a href={categoryCreateHref('document')}>Create a category?</a>
             </p>
           {:else}
-            <div class="stack">
-              {#each documentCategories as category}
-                {@const items = documentsByCategory(category)}
-                <details class="entity">
-                  <summary>
-                    <span class="summary-title">
-                      <span class="material-icons" aria-hidden="true">{editorIcon('document')}</span>
-                      <strong>{category}</strong>
-                    </span>
-                    <small class="count-pill">{items.length} document{items.length === 1 ? '' : 's'}</small>
-                  </summary>
-                  <div class="entity-body">
-                    <div class="category-context">
-                      <span class="material-icons" aria-hidden="true">description</span>
-                      <span>Editing documents in {category}</span>
-                    </div>
-                    <div class="category-tools">
-                      <form method="POST" action="?/update_creator_category" use:enhance={withFeedback} class="inline-form">
-                        <input type="hidden" name="editor_type" value="document" />
-                        <input type="hidden" name="previous_category" value={category} />
-                        <input name="next_category" value={category} required />
-                        <button type="submit">Rename Category</button>
-                      </form>
-                      <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
-                        <input type="hidden" name="editor_type" value="document" />
-                        <input type="hidden" name="category" value={category} />
-                        <button type="submit" class="danger">Delete Category</button>
-                      </form>
-                      <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
-                        <input type="hidden" name="editor_type" value="document" />
-                        <input type="hidden" name="category" value={category} />
-                        <input type="hidden" name="delete_with_content" value="1" />
-                        <button type="submit" class="danger">Delete Category + Content</button>
-                      </form>
-                    </div>
+            <form method="GET" action="/admin/creator" class="creator-filter">
+              <input type="hidden" name="editor" value="document" />
+              <label>
+                <span>Category</span>
+                <select name="document_category">
+                  {#each documentCategories as category}
+                    <option value={category} selected={normalizeKey(data.documentCategory) === normalizeKey(category)}>{category} ({categoryCount(data.creatorCatalog.documentCountsByCategory, category)})</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="creator-search">
+                <span>Search documents</span>
+                <input name="document_search" value={data.documentSearch} maxlength="120" />
+              </label>
+              <button type="submit">Search</button>
+            </form>
+            {@const category = data.documentCategory}
+            {@const total = categoryCount(data.creatorCatalog.documentCountsByCategory, category)}
+            <div class="entity">
+              <div class="selected-category-heading">
+                <span class="summary-title">
+                  <span class="material-icons" aria-hidden="true">{editorIcon('document')}</span>
+                  <strong>{category}</strong>
+                </span>
+                <small class="count-pill">{total} document{total === 1 ? '' : 's'}</small>
+              </div>
+              <div class="entity-body">
+                <div class="category-context">
+                  <span class="material-icons" aria-hidden="true">description</span>
+                  <span>Editing documents in {category}</span>
+                </div>
+                <div class="category-tools">
+                  <form method="POST" action="?/update_creator_category" use:enhance={withFeedback} class="inline-form">
+                    <input type="hidden" name="editor_type" value="document" />
+                    <input type="hidden" name="previous_category" value={category} />
+                    <input name="next_category" value={category} required />
+                    <button type="submit">Rename Category</button>
+                  </form>
+                  <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
+                    <input type="hidden" name="editor_type" value="document" />
+                    <input type="hidden" name="category" value={category} />
+                    <button type="submit" class="danger">Delete Category</button>
+                  </form>
+                  <form method="POST" action="?/delete_creator_category" use:enhance={withFeedback}>
+                    <input type="hidden" name="editor_type" value="document" />
+                    <input type="hidden" name="category" value={category} />
+                    <input type="hidden" name="delete_with_content" value="1" />
+                    <button type="submit" class="danger">Delete Category + Content</button>
+                  </form>
+                </div>
 
-                    <form
-                      method="POST"
-                      action="?/create_document"
-                      enctype="multipart/form-data"
-                      use:enhance={withResetFeedback}
-                      class="inline-form"
-                    >
-                      <input name="title" placeholder="Document title" required />
-                      <input type="hidden" name="section" value="Docs" />
-                      <input type="hidden" name="category" value={category} />
-                      <input type="hidden" name="file_url" value="" />
-                      <input type="hidden" name="content" value="" />
-                      <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.gif" />
-                      <select name="is_active">
-                        <option value="1" selected>Active</option>
-                        <option value="0">Inactive</option>
-                      </select>
-                      <button type="submit">Add Document</button>
-                    </form>
+                <form
+                  method="POST"
+                  action="?/create_document"
+                  enctype="multipart/form-data"
+                  use:enhance={withResetFeedback}
+                  class="inline-form"
+                >
+                  <input name="title" placeholder="Document title" required />
+                  <input type="hidden" name="section" value="Docs" />
+                  <input type="hidden" name="category" value={category} />
+                  <input type="hidden" name="file_url" value="" />
+                  <input type="hidden" name="content" value="" />
+                  <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.gif" />
+                  <select name="is_active">
+                    <option value="1" selected>Active</option>
+                    <option value="0">Inactive</option>
+                  </select>
+                  <button type="submit">Add Document</button>
+                </form>
 
-                    <div class="entity-items">
-                      {#if items.length === 0}
-                        <p class="empty">No documents yet.</p>
-                      {:else}
-                        {#each items as document}
+                <div class="entity-items">
+                  {#if data.documents.length === 0}
+                    <p class="empty">{data.documentSearch ? 'No matching documents.' : 'No documents yet.'}</p>
+                  {:else}
+                    {#each data.documents as document}
                           <div class="entity-item">
                             <details>
                               <summary>{document.title}</summary>
@@ -1012,12 +1210,17 @@
                               <button type="submit" class="danger">Delete</button>
                             </form>
                           </div>
-                        {/each}
-                      {/if}
-                    </div>
+                    {/each}
+                  {/if}
+                </div>
+                <nav class="creator-pagination" aria-label="Document pages">
+                  <span>Showing {data.documentTotal === 0 ? 0 : (data.documentPage - 1) * data.documentPageSize + 1}-{Math.min(data.documentPage * data.documentPageSize, data.documentTotal)} of {data.documentTotal}</span>
+                  <div>
+                    {#if data.documentPage > 1}<a href={creatorPageHref('document', data.documentPage - 1)}>Previous</a>{/if}
+                    {#if data.documentPage * data.documentPageSize < data.documentTotal}<a href={creatorPageHref('document', data.documentPage + 1)}>Next</a>{/if}
                   </div>
-                </details>
-              {/each}
+                </nav>
+              </div>
             </div>
           {/if}
         {:else}
@@ -1044,11 +1247,19 @@
             </form>
           </details>
 
-          {#if menuDocuments.length === 0}
-            <p class="empty">No menus yet.</p>
+          <form method="GET" action="/admin/creator" class="creator-filter">
+            <input type="hidden" name="editor" value="menu" />
+            <label class="creator-search">
+              <span>Search menus</span>
+              <input name="menu_search" value={data.menuSearch} maxlength="120" />
+            </label>
+            <button type="submit">Search</button>
+          </form>
+          {#if data.documents.length === 0}
+            <p class="empty">{data.menuSearch ? 'No matching menus.' : 'No menus yet.'}</p>
           {:else}
             <div class="stack">
-              {#each menuDocuments as menu}
+              {#each data.documents as menu}
                 <details class="entity">
                   <summary>
                     <span class="summary-title">
@@ -1089,6 +1300,13 @@
               {/each}
             </div>
           {/if}
+          <nav class="creator-pagination" aria-label="Menu pages">
+            <span>Showing {data.menuTotal === 0 ? 0 : (data.menuPage - 1) * data.menuPageSize + 1}-{Math.min(data.menuPage * data.menuPageSize, data.menuTotal)} of {data.menuTotal}</span>
+            <div>
+              {#if data.menuPage > 1}<a href={creatorPageHref('menu', data.menuPage - 1)}>Previous</a>{/if}
+              {#if data.menuPage * data.menuPageSize < data.menuTotal}<a href={creatorPageHref('menu', data.menuPage + 1)}>Next</a>{/if}
+            </div>
+          </nav>
         {/if}
     </section>
   </section>
@@ -1270,6 +1488,59 @@
     border-bottom: 1px solid var(--color-divider);
     color: var(--color-text-muted);
     font-size: 0.76rem;
+  }
+
+  .creator-filter {
+    display: grid;
+    grid-template-columns: minmax(160px, 1fr) minmax(200px, 1.5fr) auto;
+    gap: 0.55rem;
+    align-items: end;
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--color-divider);
+    border-bottom: 1px solid var(--color-divider);
+  }
+
+  .creator-filter label {
+    display: grid;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  .creator-filter label > span {
+    color: var(--color-text-muted);
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .creator-pagination,
+  .selected-category-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.7rem;
+  }
+
+  .creator-pagination {
+    padding-top: 0.4rem;
+    border-top: 1px solid var(--color-divider);
+    color: var(--color-text-muted);
+    font-size: 0.74rem;
+  }
+
+  .creator-pagination > div {
+    display: flex;
+    gap: 0.8rem;
+  }
+
+  .creator-pagination a {
+    color: var(--color-text);
+    text-decoration: none;
+    border-bottom: 1px solid var(--color-divider);
+  }
+
+  .selected-category-heading {
+    min-height: 2rem;
   }
 
   .category-context .material-icons {
@@ -1611,6 +1882,14 @@
 
     .header-controls {
       grid-template-columns: 1fr;
+    }
+
+    .creator-filter {
+      grid-template-columns: 1fr;
+    }
+
+    .creator-filter button {
+      justify-self: start;
     }
   }
 </style>
