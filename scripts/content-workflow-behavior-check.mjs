@@ -57,6 +57,54 @@ await check('list plus first item is one transaction, not an empty saved list on
   await assert.rejects(admin.createListSection(request({ domain: 'inventory', title: 'Stock (AM)', first_item: 'Rice' }), locals), /first item rollback/);
   assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM list_sections WHERE domain='inventory'").get().n, 0);
 });
+await check('checklist inventory and order route adapters preserve their selected tenant and domain', async ({ load, locals, insert, now, request, sqlite }) => {
+  for (const domain of ['inventory', 'orders']) {
+    for (const business of ['a', 'b']) {
+      const sectionId = `${domain}-${business}`;
+      insert('list_sections', { id: sectionId, business_id: business, domain, slug: 'stock', title: 'Stock', created_at: now, updated_at: now });
+      insert('list_items', { id: `item-${sectionId}`, business_id: business, section_id: sectionId, content: 'Rice', par_count: 4, created_at: now, updated_at: now });
+    }
+  }
+
+  const checklist = load('src/routes/lists/checklists/[section]/+page.server.ts');
+  assert.equal((await checklist.load({ locals, params: { section: 'closing' } })).items.length, 1);
+  assert.equal((await checklist.actions.toggle_checked({ locals, params: { section: 'closing' },
+    request: request({ id: 'task-a', is_checked: 1 }) })).success, true);
+  const foreignChecklistItem = await checklist.actions.toggle_checked({ locals, params: { section: 'closing' },
+    request: request({ id: 'task-b', is_checked: 1 }) });
+  assert.equal(foreignChecklistItem.status, 404);
+  assert.equal(sqlite.prepare("SELECT is_checked FROM checklist_items WHERE id='task-b'").get().is_checked, 0);
+
+  for (const domain of ['inventory', 'orders']) {
+    const route = load(`src/routes/lists/${domain}/[section]/+page.server.ts`);
+    assert.equal((await route.load({ locals, params: { section: 'stock' } })).items.length, 1);
+    const amount = domain === 'inventory' ? 6 : 3;
+    assert.equal((await route.actions.submit_prep_counts({ locals, params: { section: 'stock' },
+      request: request({ [`amount_item-${domain}-a`]: amount }) })).success, true);
+    assert.equal(sqlite.prepare('SELECT amount FROM list_items WHERE id=?').get(`item-${domain}-a`).amount, amount);
+    assert.equal(sqlite.prepare('SELECT amount FROM list_items WHERE id=?').get(`item-${domain}-b`).amount, 0);
+  }
+});
+await check('vendor route adapter delegates tenant-scoped CRUD and preserves its access redirect', async ({ load, locals, request }) => {
+  const route = load('src/routes/admin/vendors/+page.server.ts');
+  const created = await route.actions.create_vendor({ locals, request: request({ name: 'Supplier', website_url: 'example.com' }) });
+  assert.equal(created.success, true);
+  assert.equal((await route.load({ locals })).vendors.length, 1);
+  await assert.rejects(route.load({ locals: { ...locals, userRole: 'user' } }), { location: '/app' });
+});
+await check('onboarding route adapter exposes the selected authorized view without staff HR payloads', async ({ load, locals }) => {
+  const route = load('src/routes/admin/onboarding/+page.server.ts');
+  const ownerView = await route.load({ locals, url: new URL('https://criminiops.com/admin/onboarding?view=forms') });
+  assert.equal(ownerView.activeView, 'forms');
+  assert.equal(ownerView.canManageHrSetup, true);
+  const staffView = await route.load({
+    locals: { ...locals, userId: 'staff-a', userRole: 'user', businessRole: 'staff', businessPermissionTemplate: 'staff' },
+    url: new URL('https://criminiops.com/admin/onboarding?view=forms')
+  });
+  assert.equal(staffView.canManageHrSetup, false);
+  assert.deepEqual(staffView.templateItems, []);
+  assert.deepEqual(staffView.onboardingRows, []);
+});
 for (const [name, action, fields, table, id] of [
   ['list section', 'deleteListSection', { section_id: 'list-a' }, 'list_sections', 'list-a'],
   ['list item', 'deleteListItem', { id: 'item-a' }, 'list_items', 'item-a'],
