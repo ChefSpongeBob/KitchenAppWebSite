@@ -86,7 +86,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const shouldLoadOnboarding =
 		canReviewOnboarding && (permittedView === 'overview' || permittedView === 'hr');
 	const onboardingRows = shouldLoadOnboarding
-		? await loadEmployeeOnboardingDashboard(db, locals.businessId)
+		? await loadEmployeeOnboardingDashboard(db, locals.businessId, users)
 		: [];
 
 	let expiringCertifications: Array<{

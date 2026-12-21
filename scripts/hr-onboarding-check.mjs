@@ -23,7 +23,7 @@ expect('src/routes/admin/onboarding/+page.server.ts', 'admin onboarding page is 
   source.includes("'manage_onboarding'") &&
   source.includes("'manage_hr_setup'") &&
   source.includes('loadEmployeeOnboardingTemplate(db, businessId)') &&
-  source.includes('loadEmployeeOnboardingDashboard(db, businessId)')
+  source.includes('loadEmployeeOnboardingDashboard(db, businessId, packetUsers)')
 );
 
 expect('src/lib/server/admin.ts', 'invites capture tenant position, employment, and departments', (source) =>

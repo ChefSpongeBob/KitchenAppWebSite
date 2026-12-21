@@ -3496,11 +3496,12 @@ async function createEmployeeOnboardingPackageForUser(db: D1, options: {
 
 export async function loadEmployeeOnboardingDashboard(
   db: D1,
-  businessId: string
+  businessId: string,
+  preloadedUsers?: Awaited<ReturnType<typeof loadAdminUsers>>
 ): Promise<AdminOnboardingDashboardRow[]> {
   await ensureEmployeeOnboardingTables(db);
 
-  const users = await loadAdminUsers(db, businessId);
+  const users = preloadedUsers ?? await loadAdminUsers(db, businessId);
   const packages = await db
     .prepare(
       `

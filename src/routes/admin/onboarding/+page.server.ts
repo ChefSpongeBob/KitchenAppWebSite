@@ -96,15 +96,20 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     await ensureDefaultBusinessPositions(db, businessId, locals.userId ?? null);
   }
 
+  const packetUsersPromise = activeView === 'packets' && canReviewOnboarding
+    ? loadAdminUsers(db, businessId)
+    : Promise.resolve([] as Awaited<ReturnType<typeof loadAdminUsers>>);
   const [templateItems, onboardingRows, users, invites, positions, departments, recommendations] =
     await Promise.all([
       activeView === 'forms' && canManageHrSetup
         ? loadEmployeeOnboardingTemplate(db, businessId)
         : [],
       activeView === 'packets' && canReviewOnboarding
-        ? loadEmployeeOnboardingDashboard(db, businessId)
+        ? packetUsersPromise.then((packetUsers) =>
+            loadEmployeeOnboardingDashboard(db, businessId, packetUsers)
+          )
         : [],
-      activeView === 'packets' && canManageOnboarding ? loadAdminUsers(db, businessId) : [],
+      activeView === 'packets' && canManageOnboarding ? packetUsersPromise : [],
       activeView === 'invites' && canManageOnboarding ? loadAdminInvites(db, businessId) : [],
       activeView === 'invites' && canManageOnboarding
         ? loadBusinessPositions(db, businessId)

@@ -803,4 +803,23 @@ await check('department removal and its audit roll back when role cleanup fails'
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM user_schedule_roles WHERE business_id='a' AND user_id='employee'").get().n,1);
   assert.equal(t.sqlite.prepare("SELECT COUNT(*) n FROM account_audit_logs WHERE action='employee_schedule_department_updated'").get().n,0);
 });
+await check('People and onboarding packet loaders reuse the tenant roster query',async t=>{
+  const countRosterReads=async run=>{
+    let rosterReads=0;
+    const tracedDb={
+      prepare(sql){
+        if(/FROM business_users bu\s+JOIN users u ON u\.id = bu\.user_id/i.test(sql))rosterReads++;
+        return t.db.prepare(sql);
+      },
+      batch(statements){return t.db.batch(statements);}
+    };
+    await run(tracedDb);
+    return rosterReads;
+  };
+  const peopleRoute=t.load('src/routes/admin/users/+page.server.ts');
+  const onboardingRoute=t.load('src/routes/admin/onboarding/+page.server.ts');
+  const locals={...t.owner,DB:null};
+  assert.equal(await countRosterReads(db=>peopleRoute.load({locals:{...locals,DB:db},url:new URL('https://criminiops.com/admin/users?view=overview')})),1);
+  assert.equal(await countRosterReads(db=>onboardingRoute.load({locals:{...locals,DB:db},url:new URL('https://criminiops.com/admin/onboarding?view=packets')})),1);
+});
 if(failures.length){console.error(failures.length+' lifecycle checks failed');process.exitCode=1;}
