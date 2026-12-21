@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { hasLinkedCustomerSupportDeclaration, hasValidCollectedDataPurposes } from './apple-privacy-manifest-check.mjs';
+import { hasExactRequiredReasonApiDeclarations, hasLinkedAppFunctionalityDeclaration, hasLinkedCustomerSupportDeclaration, hasValidCollectedDataPurposes } from './apple-privacy-manifest-check.mjs';
 
 const root = process.cwd();
 const checks = [];
@@ -64,6 +64,19 @@ expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS privacy manifest source include
 
 expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS collected-data purposes use Apple-listed values', hasValidCollectedDataPurposes);
 expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS declares linked customer-support request data', hasLinkedCustomerSupportDeclaration);
+expect('ios/App/App/PrivacyInfo.xcprivacy', 'iOS required-reason API declaration matches the verified file-cache use', (source) =>
+  hasExactRequiredReasonApiDeclarations(source, [{
+    type: 'NSPrivacyAccessedAPICategoryFileTimestamp',
+    reasons: ['C617.1']
+  }]));
+for (const [dataType, label] of [
+  ['NSPrivacyCollectedDataTypePhotosorVideos', 'uploaded images and document photos'],
+  ['NSPrivacyCollectedDataTypeOtherDataTypes', 'additional employment and profile fields'],
+  ['NSPrivacyCollectedDataTypePaymentInfo', 'direct-deposit account references']
+]) {
+  expect('ios/App/App/PrivacyInfo.xcprivacy', `iOS declares linked ${label} for app functionality`, (source) =>
+    hasLinkedAppFunctionalityDeclaration(source, dataType));
+}
 
 expect('src/routes/+layout.svelte', 'public footer links Apple review URLs', (source) =>
   source.includes('href="/support"') &&

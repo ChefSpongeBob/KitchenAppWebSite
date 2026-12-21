@@ -14,19 +14,73 @@ const applePurposes = new Set([
   'NSPrivacyCollectedDataTypePurposeOther'
 ]);
 
-function collectedData(source) {
+const appleCollectedDataTypes = new Set([
+  'NSPrivacyCollectedDataTypeName',
+  'NSPrivacyCollectedDataTypeEmailAddress',
+  'NSPrivacyCollectedDataTypePhoneNumber',
+  'NSPrivacyCollectedDataTypePhysicalAddress',
+  'NSPrivacyCollectedDataTypeOtherUserContactInfo',
+  'NSPrivacyCollectedDataTypeHealth',
+  'NSPrivacyCollectedDataTypeFitness',
+  'NSPrivacyCollectedDataTypePaymentInfo',
+  'NSPrivacyCollectedDataTypeCreditInfo',
+  'NSPrivacyCollectedDataTypeOtherFinancialInfo',
+  'NSPrivacyCollectedDataTypePreciseLocation',
+  'NSPrivacyCollectedDataTypeCoarseLocation',
+  'NSPrivacyCollectedDataTypeSensitiveInfo',
+  'NSPrivacyCollectedDataTypeContacts',
+  'NSPrivacyCollectedDataTypeEmailsOrTextMessages',
+  'NSPrivacyCollectedDataTypePhotosorVideos',
+  'NSPrivacyCollectedDataTypeAudioData',
+  'NSPrivacyCollectedDataTypeGameplayContent',
+  'NSPrivacyCollectedDataTypeCustomerSupport',
+  'NSPrivacyCollectedDataTypeOtherUserContent',
+  'NSPrivacyCollectedDataTypeBrowsingHistory',
+  'NSPrivacyCollectedDataTypeSearchHistory',
+  'NSPrivacyCollectedDataTypeUserID',
+  'NSPrivacyCollectedDataTypeDeviceID',
+  'NSPrivacyCollectedDataTypePurchaseHistory',
+  'NSPrivacyCollectedDataTypeProductInteraction',
+  'NSPrivacyCollectedDataTypeAdvertisingData',
+  'NSPrivacyCollectedDataTypeOtherUsageData',
+  'NSPrivacyCollectedDataTypeCrashData',
+  'NSPrivacyCollectedDataTypePerformanceData',
+  'NSPrivacyCollectedDataTypeOtherDiagnosticData',
+  'NSPrivacyCollectedDataTypeEnvironmentScanning',
+  'NSPrivacyCollectedDataTypeHands',
+  'NSPrivacyCollectedDataTypeHead',
+  'NSPrivacyCollectedDataTypeOtherDataTypes'
+]);
+
+function parsedManifest(source) {
   try {
-    const manifest = plist.parse(source);
-    return Array.isArray(manifest?.NSPrivacyCollectedDataTypes) ? manifest.NSPrivacyCollectedDataTypes : null;
+    return plist.parse(source);
   } catch {
     return null;
   }
 }
 
+function collectedData(source) {
+  const manifest = parsedManifest(source);
+  return Array.isArray(manifest?.NSPrivacyCollectedDataTypes) ? manifest.NSPrivacyCollectedDataTypes : null;
+}
+
+export function hasExactRequiredReasonApiDeclarations(source, expected) {
+  const entries = parsedManifest(source)?.NSPrivacyAccessedAPITypes;
+  if (!Array.isArray(entries) || entries.length !== expected.length) return false;
+
+  return expected.every(({ type, reasons }) => {
+    const matching = entries.filter((entry) => entry?.NSPrivacyAccessedAPIType === type);
+    if (matching.length !== 1 || !Array.isArray(matching[0].NSPrivacyAccessedAPITypeReasons)) return false;
+    const actualReasons = matching[0].NSPrivacyAccessedAPITypeReasons;
+    return actualReasons.length === reasons.length && reasons.every((reason) => actualReasons.includes(reason));
+  });
+}
+
 export function hasValidCollectedDataPurposes(source) {
   const entries = collectedData(source);
   return Boolean(entries?.length && entries.every((entry) =>
-    entry && typeof entry.NSPrivacyCollectedDataType === 'string' &&
+    entry && appleCollectedDataTypes.has(entry.NSPrivacyCollectedDataType) &&
     typeof entry.NSPrivacyCollectedDataTypeLinked === 'boolean' &&
     typeof entry.NSPrivacyCollectedDataTypeTracking === 'boolean' &&
     Array.isArray(entry.NSPrivacyCollectedDataTypePurposes) &&
@@ -36,10 +90,14 @@ export function hasValidCollectedDataPurposes(source) {
 }
 
 export function hasLinkedCustomerSupportDeclaration(source) {
+  return hasLinkedAppFunctionalityDeclaration(source, 'NSPrivacyCollectedDataTypeCustomerSupport');
+}
+
+export function hasLinkedAppFunctionalityDeclaration(source, dataType) {
   const entries = collectedData(source);
-  const support = entries?.filter((entry) => entry?.NSPrivacyCollectedDataType === 'NSPrivacyCollectedDataTypeCustomerSupport');
-  return Boolean(support?.length === 1 && support[0].NSPrivacyCollectedDataTypeLinked === true &&
-    support[0].NSPrivacyCollectedDataTypeTracking === false &&
-    Array.isArray(support[0].NSPrivacyCollectedDataTypePurposes) &&
-    support[0].NSPrivacyCollectedDataTypePurposes.includes('NSPrivacyCollectedDataTypePurposeAppFunctionality'));
+  const matching = entries?.filter((entry) => entry?.NSPrivacyCollectedDataType === dataType);
+  return Boolean(matching?.length === 1 && matching[0].NSPrivacyCollectedDataTypeLinked === true &&
+    matching[0].NSPrivacyCollectedDataTypeTracking === false &&
+    Array.isArray(matching[0].NSPrivacyCollectedDataTypePurposes) &&
+    matching[0].NSPrivacyCollectedDataTypePurposes.includes('NSPrivacyCollectedDataTypePurposeAppFunctionality'));
 }
