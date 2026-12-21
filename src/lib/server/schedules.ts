@@ -290,6 +290,41 @@ export function scheduleWriteGuard(context: ScheduleWriteContext) {
       context.authority.businessId, context.authority.actor, context.authority.businessId, context.scopeProof] };
 }
 
+function scheduleDepartmentWriteGuard(context: ScheduleWriteContext, departmentExpression: string) {
+  return context.scope.hasAllAccess
+    ? { sql: '1 = 1', values: [] as string[] }
+    : { sql: `${departmentExpression} IN (SELECT value FROM json_each(?))`,
+        values: [JSON.stringify(context.scope.allowedDepartments)] };
+}
+
+function scheduleDepartmentValueWriteGuard(context: ScheduleWriteContext, department: string) {
+  return context.scope.hasAllAccess
+    ? { sql: '1 = 1', values: [] as string[] }
+    : { sql: '? IN (SELECT value FROM json_each(?))',
+        values: [department, JSON.stringify(context.scope.allowedDepartments)] };
+}
+
+function scheduleEmployeeWriteGuard(context: ScheduleWriteContext, userExpression: string) {
+  return context.scope.hasAllAccess
+    ? { sql: '1 = 1', values: [] as string[] }
+    : { sql: `EXISTS (SELECT 1 FROM user_schedule_departments target_scope
+        WHERE target_scope.business_id = ? AND target_scope.user_id = ${userExpression}
+          AND target_scope.department IN (SELECT value FROM json_each(?)))`,
+        values: [context.authority.businessId, JSON.stringify(context.scope.allowedDepartments)] };
+}
+
+function scheduleMemberWriteGuard(locals: App.Locals, businessId: string) {
+  if (!locals.userId || !locals.sessionId) return null;
+  return {
+    sql: `${liveHrSessionSql} AND EXISTS (SELECT 1 FROM business_users current_membership
+      JOIN businesses current_business ON current_business.id = current_membership.business_id
+      WHERE current_membership.business_id = ? AND current_membership.user_id = ?
+        AND COALESCE(current_membership.is_active, 1) = 1
+        AND COALESCE(current_business.status, 'active') IN ('active', 'trialing', 'past_due', 'pending_payment'))`,
+    values: [locals.sessionId, locals.userId, businessId, locals.userId]
+  };
+}
+
 export async function loadScheduleManagerDepartments(
   db: DB,
   locals: App.Locals,
@@ -1430,11 +1465,25 @@ export async function ensureScheduleSchema(db: DB) {
   }
 }
 
+export function getOrCreateScheduleWeek(
+  db: DB,
+  weekStart: string,
+  userId?: string | null,
+  businessId?: string
+): Promise<ScheduleWeek & { created: boolean }>;
+export function getOrCreateScheduleWeek(
+  db: DB,
+  weekStart: string,
+  userId: string | null | undefined,
+  businessId: string,
+  context: ScheduleWriteContext
+): Promise<(ScheduleWeek & { created: boolean }) | null>;
 export async function getOrCreateScheduleWeek(
   db: DB,
   weekStart: string,
   userId?: string | null,
-  businessId = ''
+  businessId = '',
+  context?: ScheduleWriteContext
 ) {
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
@@ -1464,22 +1513,20 @@ export async function getOrCreateScheduleWeek(
 
   let week = await readWeek();
 
+  let created = false;
   if (!week) {
     const now = Math.floor(Date.now() / 1000);
     const id = crypto.randomUUID();
-    await db
-      .prepare(
-        `
-        INSERT INTO schedule_weeks (id, week_start, status, published_at, updated_at, updated_by, business_id)
-        VALUES (?, ?, 'draft', NULL, ?, ?, ?)
-        ON CONFLICT(business_id, week_start) DO NOTHING
-        `
-      )
-      .bind(id, weekStart, now, userId ?? null, businessId)
-      .run();
+    const guard = context ? scheduleWriteGuard(context) : null;
+    const inserted = await db.prepare(`
+      INSERT INTO schedule_weeks (id, week_start, status, published_at, updated_at, updated_by, business_id)
+      SELECT ?, ?, 'draft', NULL, ?, ?, ? WHERE ${guard?.sql ?? '1 = 1'}
+      ON CONFLICT(business_id, week_start) DO NOTHING
+    `).bind(id, weekStart, now, userId ?? null, businessId, ...(guard?.values ?? [])).run();
+    created = Number(inserted.meta?.changes ?? 0) === 1;
 
     week = await readWeek();
-    if (!week) throw new Error('Schedule week could not be created.');
+    if (!week) return null;
   }
 
   return {
@@ -1491,19 +1538,21 @@ export async function getOrCreateScheduleWeek(
     draftVersion: week.draft_version ?? 0,
     publishedVersion: week.published_version ?? 0,
     hasUnpublishedChanges: (week.has_unpublished_changes ?? 0) === 1,
-    draftUpdatedAt: week.draft_updated_at ?? null
-  } satisfies ScheduleWeek;
+    draftUpdatedAt: week.draft_updated_at ?? null,
+    created
+  } satisfies ScheduleWeek & { created: boolean };
 }
 
-async function ensureScheduleDraftInitialized(db: DB, weekId: string, businessId: string) {
+async function ensureScheduleDraftInitialized(db: DB, weekId: string, businessId: string, context: ScheduleWriteContext) {
   const week = await db
     .prepare(`SELECT draft_initialized FROM schedule_weeks WHERE id = ? AND business_id = ? LIMIT 1`)
     .bind(weekId, businessId)
     .first<{ draft_initialized: number }>();
   if (!week) throw new Error('Schedule week not found.');
-  if (week.draft_initialized === 1) return;
+  if (week.draft_initialized === 1) return true;
+  const guard = scheduleWriteGuard(context);
 
-  await db.batch([
+  const results = await db.batch([
     db
       .prepare(
         `
@@ -1517,10 +1566,10 @@ async function ensureScheduleDraftInitialized(db: DB, weekId: string, businessId
           start_time, end_label, COALESCE(break_minutes, 0), notes, sort_order,
           created_at, updated_at, business_id
         FROM schedule_shifts
-        WHERE week_id = ? AND business_id = ?
+        WHERE week_id = ? AND business_id = ? AND ${guard.sql}
         `
       )
-      .bind(weekId, businessId),
+      .bind(weekId, businessId, ...guard.values),
     db
       .prepare(
         `
@@ -1532,10 +1581,10 @@ async function ensureScheduleDraftInitialized(db: DB, weekId: string, businessId
           id, week_id, shift_date, department, role, detail, start_time,
           end_label, COALESCE(break_minutes, 0), notes, sort_order, created_at, updated_at, business_id
         FROM schedule_open_shifts
-        WHERE week_id = ? AND business_id = ?
+        WHERE week_id = ? AND business_id = ? AND ${guard.sql}
         `
       )
-      .bind(weekId, businessId),
+      .bind(weekId, businessId, ...guard.values),
     db
       .prepare(
         `
@@ -1544,16 +1593,32 @@ async function ensureScheduleDraftInitialized(db: DB, weekId: string, businessId
         )
         SELECT week_id, user_id, sort_order, created_at, updated_at, business_id
         FROM schedule_week_team
-        WHERE week_id = ? AND business_id = ?
+        WHERE week_id = ? AND business_id = ? AND ${guard.sql}
         `
       )
-      .bind(weekId, businessId),
+      .bind(weekId, businessId, ...guard.values),
     db
       .prepare(
-        `UPDATE schedule_weeks SET draft_initialized = 1 WHERE id = ? AND business_id = ? AND draft_initialized = 0`
+        `UPDATE schedule_weeks SET draft_initialized = 1 WHERE id = ? AND business_id = ? AND draft_initialized = 0 AND ${guard.sql}`
       )
-      .bind(weekId, businessId)
+      .bind(weekId, businessId, ...guard.values)
   ]);
+  return Number(results[3]?.meta?.changes ?? 0) === 1;
+}
+
+async function removeUnusedCreatedScheduleWeek(db: DB, week: ScheduleWeek & { created: boolean }, businessId: string) {
+  if (!week.created) return;
+  await db.prepare(`DELETE FROM schedule_weeks
+    WHERE id = ? AND business_id = ? AND status = 'draft' AND draft_version = 0 AND published_version = 0
+      AND NOT EXISTS (SELECT 1 FROM schedule_shifts WHERE week_id = ? AND business_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_open_shifts WHERE week_id = ? AND business_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_week_team WHERE week_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_draft_shifts WHERE week_id = ? AND business_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_draft_open_shifts WHERE week_id = ? AND business_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_draft_week_team WHERE week_id = ? AND business_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM schedule_publish_history WHERE schedule_week_id = ? AND business_id = ?)`)
+    .bind(week.id, businessId, week.id, businessId, week.id, businessId, week.id, week.id, businessId,
+      week.id, businessId, week.id, businessId, week.id, businessId).run();
 }
 
 export async function loadScheduleRoleOptionsByDepartment(
@@ -3216,12 +3281,13 @@ function availabilityReplacementStatements(
   businessId: string,
   userId: string,
   rows: UserScheduleAvailability[],
-  now: number
+  now: number,
+  guard: ReturnType<typeof scheduleWriteGuard>
 ) {
   return [
     db
-      .prepare(`DELETE FROM user_schedule_availability WHERE user_id = ? AND business_id = ?`)
-      .bind(userId, businessId),
+      .prepare(`DELETE FROM user_schedule_availability WHERE user_id = ? AND business_id = ? AND ${guard.sql}`)
+      .bind(userId, businessId, ...guard.values),
     ...rows.map((row) =>
       db
         .prepare(
@@ -3229,10 +3295,10 @@ function availabilityReplacementStatements(
           INSERT INTO user_schedule_availability (
             user_id, weekday, is_available, start_time, end_time, updated_at, business_id
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}
           `
         )
-        .bind(userId, row.weekday, row.isAvailable ? 1 : 0, row.startTime, row.endTime, now, businessId)
+        .bind(userId, row.weekday, row.isAvailable ? 1 : 0, row.startTime, row.endTime, now, businessId, ...guard.values)
     )
   ];
 }
@@ -3261,19 +3327,28 @@ export async function saveUserScheduleAvailability(request: Request, locals: App
 
   const now = Math.floor(Date.now() / 1000);
   if (requireScheduleManager(locals)) {
-    await db.batch([
-      ...availabilityReplacementStatements(db, businessId, locals.userId, normalized.rows, now),
+    const context = await scheduleWriteContext(db, locals, businessId);
+    if (!context) return fail(403, { error: 'Schedule access required.' });
+    const guard = scheduleWriteGuard(context);
+    const results = await db.batch([
+      ...availabilityReplacementStatements(db, businessId, locals.userId, normalized.rows, now, guard),
       db
         .prepare(
           `UPDATE user_schedule_availability_requests
            SET status = 'approved', manager_note = 'Applied directly by schedule manager.',
                updated_at = ?, resolved_at = ?, resolved_by_user_id = ?
-           WHERE business_id = ? AND user_id = ? AND status = 'pending'`
+           WHERE business_id = ? AND user_id = ? AND status = 'pending' AND ${guard.sql}`
         )
-        .bind(now, now, locals.userId, businessId, locals.userId)
+        .bind(now, now, locals.userId, businessId, locals.userId, ...guard.values)
     ]);
+    if (results.slice(1, 8).some(result => Number(result?.meta?.changes ?? 0) !== 1)) {
+      return fail(409, { error: 'Schedule access changed. Refresh before updating availability.' });
+    }
     return { success: true, message: 'Availability updated.' };
   }
+
+  const memberGuard = scheduleMemberWriteGuard(locals, businessId);
+  if (!memberGuard) return fail(403, { error: 'Sign in required.' });
 
   const existing = await db
     .prepare(
@@ -3286,24 +3361,26 @@ export async function saveUserScheduleAvailability(request: Request, locals: App
   const availabilityJson = JSON.stringify(normalized.rows);
 
   if (existing) {
-    await db
+    const updated = await db
       .prepare(
         `UPDATE user_schedule_availability_requests
          SET availability_json = ?, manager_note = '', updated_at = ?
-         WHERE id = ? AND business_id = ? AND user_id = ? AND status = 'pending'`
+         WHERE id = ? AND business_id = ? AND user_id = ? AND status = 'pending' AND ${memberGuard.sql}`
       )
-      .bind(availabilityJson, now, existing.id, businessId, locals.userId)
+      .bind(availabilityJson, now, existing.id, businessId, locals.userId, ...memberGuard.values)
       .run();
+    if (!updated.meta.changes) return fail(409, { error: 'Your schedule access changed. Refresh before submitting availability.' });
   } else {
-    await db
+    const created = await db
       .prepare(
         `INSERT INTO user_schedule_availability_requests (
            id, business_id, user_id, availability_json, status, manager_note,
            created_at, updated_at, resolved_at, resolved_by_user_id
-         ) VALUES (?, ?, ?, ?, 'pending', '', ?, ?, NULL, NULL)`
+         ) SELECT ?, ?, ?, ?, 'pending', '', ?, ?, NULL, NULL WHERE ${memberGuard.sql}`
       )
-      .bind(crypto.randomUUID(), businessId, locals.userId, availabilityJson, now, now)
+      .bind(crypto.randomUUID(), businessId, locals.userId, availabilityJson, now, now, ...memberGuard.values)
       .run();
+    if (!created.meta.changes) return fail(409, { error: 'Your schedule access changed. Refresh before submitting availability.' });
   }
 
   await recordOperationalEventBestEffort(
@@ -3332,6 +3409,8 @@ export async function createUserScheduleTimeOffRequest(request: Request, locals:
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const startDate = String(form.get('start_date') ?? '').trim();
   const endDate = String(form.get('end_date') ?? '').trim();
@@ -3365,18 +3444,19 @@ export async function createUserScheduleTimeOffRequest(request: Request, locals:
 
   const now = Math.floor(Date.now() / 1000);
   const timeOffRequestId = crypto.randomUUID();
-  await db
+  const created = await db
     .prepare(
       `
       INSERT INTO user_schedule_time_off_requests (
         id, user_id, start_date, end_date, note, status, manager_note,
         created_at, updated_at, resolved_at, resolved_by_user_id, business_id
       )
-      VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?, NULL, NULL, ?)
+      SELECT ?, ?, ?, ?, ?, 'pending', '', ?, ?, NULL, NULL, ? WHERE ${guard.sql}
       `
     )
-    .bind(timeOffRequestId, locals.userId, startDate, endDate, note, now, now, businessId)
+    .bind(timeOffRequestId, locals.userId, startDate, endDate, note, now, now, businessId, ...guard.values)
     .run();
+  if (!created.meta.changes) return fail(409, { error: 'Your schedule access changed. Refresh before submitting time off.' });
   await recordOperationalEventBestEffort(
     db,
     {
@@ -3404,6 +3484,8 @@ export async function cancelUserScheduleTimeOffRequest(request: Request, locals:
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   if (!requestId) return fail(400, { error: 'Missing request id.' });
@@ -3427,10 +3509,12 @@ export async function cancelUserScheduleTimeOffRequest(request: Request, locals:
     return fail(404, { error: 'That pending time off request could not be found.' });
   }
 
-  await db
-    .prepare(`DELETE FROM user_schedule_time_off_requests WHERE id = ? AND business_id = ?`)
-    .bind(requestId, businessId)
+  const removed = await db
+    .prepare(`DELETE FROM user_schedule_time_off_requests
+      WHERE id = ? AND business_id = ? AND user_id = ? AND status = 'pending' AND ${guard.sql}`)
+    .bind(requestId, businessId, locals.userId, ...guard.values)
     .run();
+  if (!removed.meta.changes) return fail(409, { error: 'That request changed or your schedule access was revoked. Refresh and try again.' });
   return { success: true, message: 'Pending time off request removed.' };
 }
 
@@ -3442,6 +3526,8 @@ export async function offerScheduleShift(request: Request, locals: App.Locals) {
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   const targetUserId = String(form.get('target_user_id') ?? '').trim();
@@ -3473,17 +3559,18 @@ export async function offerScheduleShift(request: Request, locals: App.Locals) {
 
   const now = Math.floor(Date.now() / 1000);
   const offerId = crypto.randomUUID();
-  await db
+  const created = await db
     .prepare(
       `
       INSERT INTO schedule_shift_offers (
         id, shift_id, offered_by_user_id, target_user_id, requested_by_user_id, manager_note, created_at, updated_at, business_id
       )
-      VALUES (?, ?, ?, ?, NULL, '', ?, ?, ?)
+      SELECT ?, ?, ?, ?, NULL, '', ?, ?, ? WHERE ${guard.sql}
       `
     )
-    .bind(offerId, shiftId, locals.userId, targetUserId || null, now, now, businessId)
+    .bind(offerId, shiftId, locals.userId, targetUserId || null, now, now, businessId, ...guard.values)
     .run();
+  if (!created.meta.changes) return fail(409, { error: 'Your schedule access changed. Refresh before offering this shift.' });
   await recordOperationalEventBestEffort(
     db,
     {
@@ -3511,6 +3598,8 @@ export async function cancelScheduleShiftOffer(request: Request, locals: App.Loc
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   if (!shiftId) return fail(400, { error: 'Missing shift id.' });
@@ -3523,7 +3612,9 @@ export async function cancelScheduleShiftOffer(request: Request, locals: App.Loc
     return fail(404, { error: 'That shift offer could not be cancelled.' });
   }
 
-  await db.prepare(`DELETE FROM schedule_shift_offers WHERE shift_id = ? AND business_id = ?`).bind(shiftId, businessId).run();
+  const cancelled = await db.prepare(`DELETE FROM schedule_shift_offers WHERE shift_id = ? AND business_id = ? AND ${guard.sql}`)
+    .bind(shiftId, businessId, ...guard.values).run();
+  if (!cancelled.meta.changes) return fail(409, { error: 'That shift offer changed or your schedule access was revoked. Refresh and try again.' });
   return { success: true };
 }
 
@@ -3535,6 +3626,8 @@ export async function requestScheduleShiftOffer(request: Request, locals: App.Lo
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   if (!shiftId) return fail(400, { error: 'Missing shift id.' });
@@ -3595,8 +3688,8 @@ export async function requestScheduleShiftOffer(request: Request, locals: App.Lo
 
   const claimed = await db
     .prepare(`UPDATE schedule_shift_offers SET requested_by_user_id = ?, updated_at = ?
-      WHERE shift_id = ? AND business_id = ? AND requested_by_user_id IS NULL`)
-    .bind(locals.userId, Math.floor(Date.now() / 1000), shiftId, businessId)
+      WHERE shift_id = ? AND business_id = ? AND requested_by_user_id IS NULL AND ${guard.sql}`)
+    .bind(locals.userId, Math.floor(Date.now() / 1000), shiftId, businessId, ...guard.values)
     .run();
   if (!claimed.meta.changes) return fail(409, { error: 'That shift request changed. Refresh and try again.' });
   await recordOperationalEventBestEffort(
@@ -3626,6 +3719,8 @@ export async function withdrawScheduleShiftRequest(request: Request, locals: App
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   if (!shiftId) return fail(400, { error: 'Missing shift id.' });
@@ -3638,10 +3733,12 @@ export async function withdrawScheduleShiftRequest(request: Request, locals: App
     return fail(404, { error: 'That shift request could not be withdrawn.' });
   }
 
-  await db
-    .prepare(`UPDATE schedule_shift_offers SET requested_by_user_id = NULL, updated_at = ? WHERE shift_id = ? AND business_id = ?`)
-    .bind(Math.floor(Date.now() / 1000), shiftId, businessId)
+  const withdrawn = await db
+    .prepare(`UPDATE schedule_shift_offers SET requested_by_user_id = NULL, updated_at = ?
+      WHERE shift_id = ? AND business_id = ? AND requested_by_user_id = ? AND ${guard.sql}`)
+    .bind(Math.floor(Date.now() / 1000), shiftId, businessId, locals.userId, ...guard.values)
     .run();
+  if (!withdrawn.meta.changes) return fail(409, { error: 'That shift request changed or your schedule access was revoked. Refresh and try again.' });
 
   return { success: true };
 }
@@ -3654,6 +3751,8 @@ export async function requestScheduleOpenShift(request: Request, locals: App.Loc
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const openShiftId = String(form.get('open_shift_id') ?? '').trim();
   if (!openShiftId) return fail(400, { error: 'Missing open shift id.' });
@@ -3684,21 +3783,22 @@ export async function requestScheduleOpenShift(request: Request, locals: App.Loc
 
   const now = Math.floor(Date.now() / 1000);
   const openShiftRequestId = crypto.randomUUID();
-  await db
+  const created = await db
     .prepare(
       `
       INSERT INTO schedule_open_shift_requests (
         id, open_shift_id, requested_by_user_id, status, manager_note, created_at, updated_at, business_id
       )
-      VALUES (?, ?, ?, 'pending', '', ?, ?, ?)
+      SELECT ?, ?, ?, 'pending', '', ?, ?, ? WHERE ${guard.sql}
       ON CONFLICT(open_shift_id, requested_by_user_id) DO UPDATE SET
         status = 'pending',
         updated_at = excluded.updated_at,
         business_id = excluded.business_id
       `
     )
-    .bind(openShiftRequestId, openShiftId, locals.userId, now, now, businessId)
+    .bind(openShiftRequestId, openShiftId, locals.userId, now, now, businessId, ...guard.values)
     .run();
+  if (!created.meta.changes) return fail(409, { error: 'Your schedule access changed. Refresh before requesting this shift.' });
   await recordOperationalEventBestEffort(
     db,
     {
@@ -3725,19 +3825,25 @@ export async function withdrawScheduleOpenShiftRequest(request: Request, locals:
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
+  const guard = scheduleMemberWriteGuard(locals, businessId);
+  if (!guard) return fail(403, { error: 'Sign in required.' });
   const form = await request.formData();
   const openShiftId = String(form.get('open_shift_id') ?? '').trim();
   if (!openShiftId) return fail(400, { error: 'Missing open shift id.' });
 
-  await db
+  const removed = await db
     .prepare(
       `
       DELETE FROM schedule_open_shift_requests
-      WHERE open_shift_id = ? AND requested_by_user_id = ? AND business_id = ? AND status = 'pending'
+      WHERE open_shift_id = ? AND requested_by_user_id = ? AND business_id = ? AND status = 'pending' AND ${guard.sql}
       `
     )
-    .bind(openShiftId, locals.userId, businessId)
+    .bind(openShiftId, locals.userId, businessId, ...guard.values)
     .run();
+  if (!removed.meta.changes) {
+    const stillAuthorized = await db.prepare(`SELECT 1 AS allowed WHERE ${guard.sql}`).bind(...guard.values).first<{ allowed: number }>();
+    if (!stillAuthorized?.allowed) return fail(409, { error: 'Your schedule access changed. Refresh before withdrawing that request.' });
+  }
 
   return { success: true, message: 'Open shift request withdrawn.' };
 }
@@ -3784,6 +3890,8 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   if (!shiftId) return fail(400, { error: 'Missing shift id.' });
@@ -3829,7 +3937,9 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
     .bind(...assignmentGuard.bindings).first<{ allowed: number }>();
   if (!eligible?.allowed) return fail(400, { error: 'That employee has a conflicting shift or approved time off.' });
 
-  await ensureScheduleDraftInitialized(db, offer.week_id, businessId);
+  if (!await ensureScheduleDraftInitialized(db, offer.week_id, businessId, context)) {
+    return fail(409, { error: 'Schedule access changed. Reload before approving this request.' });
+  }
   const draftState = await db
     .prepare(
       `
@@ -3879,6 +3989,9 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
 
   const now = Math.floor(Date.now() / 1000);
   const writeToken = crypto.randomUUID();
+  const accessGuard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentWriteGuard(context, 'live.department');
+  const targetGuard = scheduleEmployeeWriteGuard(context, 'offer_scope.requested_by_user_id');
   const results = await commitScheduleApproval(db, {
     businessId, weekId: offer.week_id, weekStart: draftState.week_start,
     userId: locals.userId, now, writeToken, note: 'Shift transfer approved'
@@ -3891,6 +4004,7 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
         WHERE id = ? AND business_id = ?
           AND draft_version = ?
           AND draft_write_token IS NULL
+           AND ${accessGuard.sql}
           AND EXISTS (
             SELECT 1
             FROM schedule_shifts live
@@ -3900,10 +4014,12 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
              AND draft.business_id = live.business_id
             WHERE live.id = ? AND live.week_id = ? AND live.business_id = ?
               AND draft.user_id = live.user_id
+              AND ${departmentGuard.sql}
           )
           AND EXISTS (
-            SELECT 1 FROM schedule_shift_offers
-            WHERE shift_id = ? AND business_id = ? AND requested_by_user_id = ?
+            SELECT 1 FROM schedule_shift_offers offer_scope
+            WHERE offer_scope.shift_id = ? AND offer_scope.business_id = ?
+              AND offer_scope.requested_by_user_id = ? AND ${targetGuard.sql}
           )
           AND (${assignmentGuard.sql})
         `
@@ -3913,12 +4029,15 @@ export async function approveScheduleShiftOffer(request: Request, locals: App.Lo
         offer.week_id,
         businessId,
         draftState.draft_version,
+        ...accessGuard.values,
         shiftId,
         offer.week_id,
         businessId,
+        ...departmentGuard.values,
         shiftId,
         businessId,
         offer.requested_by_user_id,
+        ...targetGuard.values,
         ...assignmentGuard.bindings
       ),
     db
@@ -4075,6 +4194,8 @@ export async function declineScheduleShiftOffer(request: Request, locals: App.Lo
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const shiftId = String(form.get('shift_id') ?? '').trim();
   if (!shiftId) return fail(400, { error: 'Missing shift id.' });
@@ -4100,10 +4221,16 @@ export async function declineScheduleShiftOffer(request: Request, locals: App.Lo
   );
   if (departmentAccessFailure) return departmentAccessFailure;
 
-  await db
-    .prepare(`UPDATE schedule_shift_offers SET requested_by_user_id = NULL, updated_at = ? WHERE shift_id = ? AND business_id = ?`)
-    .bind(Math.floor(Date.now() / 1000), shiftId, businessId)
+  const guard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentWriteGuard(context, 'shift_scope.department');
+  const declined = await db
+    .prepare(`UPDATE schedule_shift_offers SET requested_by_user_id = NULL, updated_at = ?
+      WHERE shift_id = ? AND business_id = ? AND requested_by_user_id IS NOT NULL AND ${guard.sql}
+        AND EXISTS (SELECT 1 FROM schedule_shifts shift_scope WHERE shift_scope.id = ?
+          AND shift_scope.business_id = ? AND ${departmentGuard.sql})`)
+    .bind(Math.floor(Date.now() / 1000), shiftId, businessId, ...guard.values, shiftId, businessId, ...departmentGuard.values)
     .run();
+  if (!declined.meta.changes) return fail(409, { error: 'That request changed or schedule access was revoked. Refresh and try again.' });
   await recordOperationalEventBestEffort(
     db,
     {
@@ -4131,6 +4258,8 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   if (!requestId) return fail(400, { error: 'Missing request id.' });
@@ -4193,7 +4322,9 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
     .bind(...assignmentGuard.bindings).first<{ allowed: number }>();
   if (!eligible?.allowed) return fail(400, { error: 'That employee has a conflicting shift or approved time off.' });
 
-  await ensureScheduleDraftInitialized(db, row.week_id, businessId);
+  if (!await ensureScheduleDraftInitialized(db, row.week_id, businessId, context)) {
+    return fail(409, { error: 'Schedule access changed. Reload before approving this request.' });
+  }
   const draftState = await db
     .prepare(
       `
@@ -4221,6 +4352,9 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
   const now = Math.floor(Date.now() / 1000);
   const assignedShiftId = crypto.randomUUID();
   const writeToken = crypto.randomUUID();
+  const accessGuard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentWriteGuard(context, 'live.department');
+  const targetGuard = scheduleEmployeeWriteGuard(context, 'request_scope.requested_by_user_id');
   const results = await commitScheduleApproval(db, {
     businessId, weekId: row.week_id, weekStart: draftState.week_start,
     userId: locals.userId, now, writeToken, note: 'Open shift assigned'
@@ -4233,6 +4367,7 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
         WHERE id = ? AND business_id = ?
           AND draft_version = ?
           AND draft_write_token IS NULL
+          AND ${accessGuard.sql}
           AND EXISTS (
             SELECT 1
             FROM schedule_open_shifts live
@@ -4246,11 +4381,13 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
               AND draft.role = live.role
               AND draft.start_time = live.start_time
               AND draft.end_label = live.end_label
+              AND ${departmentGuard.sql}
           )
           AND EXISTS (
-            SELECT 1 FROM schedule_open_shift_requests
-            WHERE id = ? AND open_shift_id = ? AND requested_by_user_id = ?
-              AND business_id = ? AND status = 'pending'
+            SELECT 1 FROM schedule_open_shift_requests request_scope
+            WHERE request_scope.id = ? AND request_scope.open_shift_id = ? AND request_scope.requested_by_user_id = ?
+              AND request_scope.business_id = ? AND request_scope.status = 'pending'
+              AND ${targetGuard.sql}
           )
           AND (${assignmentGuard.sql})
         `
@@ -4260,13 +4397,16 @@ export async function approveScheduleOpenShiftRequest(request: Request, locals: 
         row.week_id,
         businessId,
         draftState.draft_version,
+        ...accessGuard.values,
         row.open_shift_id,
         row.week_id,
         businessId,
+        ...departmentGuard.values,
         requestId,
         row.open_shift_id,
         row.requested_by_user_id,
         businessId,
+        ...targetGuard.values,
         ...assignmentGuard.bindings
       ),
     db
@@ -4448,6 +4588,8 @@ export async function declineScheduleOpenShiftRequest(request: Request, locals: 
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   if (!requestId) return fail(400, { error: 'Missing request id.' });
@@ -4473,16 +4615,24 @@ export async function declineScheduleOpenShiftRequest(request: Request, locals: 
   );
   if (departmentAccessFailure) return departmentAccessFailure;
 
-  await db
+  const guard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentWriteGuard(context, 'open_shift_scope.department');
+  const declined = await db
     .prepare(
       `
-      UPDATE schedule_open_shift_requests
+      UPDATE schedule_open_shift_requests AS request_row
       SET status = 'declined', updated_at = ?, resolved_at = ?, resolved_by_user_id = ?
-      WHERE id = ? AND business_id = ?
+      WHERE id = ? AND business_id = ? AND status = 'pending'
+        AND ${guard.sql}
+        AND EXISTS (SELECT 1 FROM schedule_open_shifts open_shift_scope
+          WHERE open_shift_scope.id = request_row.open_shift_id AND open_shift_scope.business_id = request_row.business_id
+            AND ${departmentGuard.sql})
       `
     )
-    .bind(Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), locals.userId, requestId, businessId)
+    .bind(Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000), locals.userId, requestId, businessId,
+      ...guard.values, ...departmentGuard.values)
     .run();
+  if (!declined.meta.changes) return fail(409, { error: 'That request changed or schedule access was revoked. Refresh and try again.' });
   await recordOperationalEventBestEffort(
     db,
     {
@@ -4510,6 +4660,8 @@ export async function approveScheduleTimeOffRequest(request: Request, locals: Ap
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   const managerNote = String(form.get('manager_note') ?? '').trim();
@@ -4524,19 +4676,22 @@ export async function approveScheduleTimeOffRequest(request: Request, locals: Ap
   if (userAccessFailure) return userAccessFailure;
 
   const now = Math.floor(Date.now() / 1000);
+  const guard = scheduleWriteGuard(context);
+  const employeeGuard = scheduleEmployeeWriteGuard(context, 'request_row.user_id');
   const resolved = await db
     .prepare(
       `
-      UPDATE user_schedule_time_off_requests
+      UPDATE user_schedule_time_off_requests AS request_row
       SET status = 'approved',
           manager_note = ?,
           updated_at = ?,
           resolved_at = ?,
           resolved_by_user_id = ?
       WHERE id = ? AND business_id = ? AND status = 'pending'
+        AND ${guard.sql} AND ${employeeGuard.sql}
       `
     )
-    .bind(managerNote, now, now, locals.userId, requestId, businessId)
+    .bind(managerNote, now, now, locals.userId, requestId, businessId, ...guard.values, ...employeeGuard.values)
     .run();
   if (!resolved.meta.changes) return fail(409, { error: 'That request changed. Refresh and try again.' });
   await recordOperationalEventBestEffort(
@@ -4565,6 +4720,8 @@ export async function declineScheduleTimeOffRequest(request: Request, locals: Ap
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   const managerNote = String(form.get('manager_note') ?? '').trim();
@@ -4579,19 +4736,22 @@ export async function declineScheduleTimeOffRequest(request: Request, locals: Ap
   if (userAccessFailure) return userAccessFailure;
 
   const now = Math.floor(Date.now() / 1000);
+  const guard = scheduleWriteGuard(context);
+  const employeeGuard = scheduleEmployeeWriteGuard(context, 'request_row.user_id');
   const resolved = await db
     .prepare(
       `
-      UPDATE user_schedule_time_off_requests
+      UPDATE user_schedule_time_off_requests AS request_row
       SET status = 'declined',
           manager_note = ?,
           updated_at = ?,
           resolved_at = ?,
           resolved_by_user_id = ?
       WHERE id = ? AND business_id = ? AND status = 'pending'
+        AND ${guard.sql} AND ${employeeGuard.sql}
       `
     )
-    .bind(managerNote, now, now, locals.userId, requestId, businessId)
+    .bind(managerNote, now, now, locals.userId, requestId, businessId, ...guard.values, ...employeeGuard.values)
     .run();
   if (!resolved.meta.changes) return fail(409, { error: 'That request changed. Refresh and try again.' });
   await recordOperationalEventBestEffort(
@@ -4620,6 +4780,8 @@ export async function approveScheduleAvailabilityRequest(request: Request, local
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   const managerNote = String(form.get('manager_note') ?? '').trim().slice(0, 500);
@@ -4648,14 +4810,18 @@ export async function approveScheduleAvailabilityRequest(request: Request, local
   if (normalized.error) return fail(400, { error: normalized.error });
 
   const now = Math.floor(Date.now() / 1000);
+  const guard = scheduleWriteGuard(context);
+  const employeeGuard = scheduleEmployeeWriteGuard(context, 'request_row.user_id');
   const results = await db.batch([
     db
       .prepare(
-        `UPDATE user_schedule_availability_requests
+        `UPDATE user_schedule_availability_requests AS request_row
          SET status = 'approved', manager_note = ?, updated_at = ?, resolved_at = ?, resolved_by_user_id = ?
-         WHERE id = ? AND business_id = ? AND status = 'pending' AND availability_json = ?`
+         WHERE id = ? AND business_id = ? AND status = 'pending' AND availability_json = ?
+           AND ${guard.sql} AND ${employeeGuard.sql}`
       )
-      .bind(managerNote, now, now, locals.userId, requestId, businessId, existing.availability_json),
+      .bind(managerNote, now, now, locals.userId, requestId, businessId, existing.availability_json,
+        ...guard.values, ...employeeGuard.values),
     // All seven days are supplied; one guarded upsert keeps the review and applied rows atomic.
     db.prepare(`
       INSERT INTO user_schedule_availability (business_id, user_id, weekday, is_available, start_time, end_time, updated_at)
@@ -4695,6 +4861,8 @@ export async function declineScheduleAvailabilityRequest(request: Request, local
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const requestId = String(form.get('request_id') ?? '').trim();
   const managerNote = String(form.get('manager_note') ?? '').trim().slice(0, 500);
@@ -4714,14 +4882,18 @@ export async function declineScheduleAvailabilityRequest(request: Request, local
   if (userAccessFailure) return userAccessFailure;
 
   const now = Math.floor(Date.now() / 1000);
-  await db
+  const guard = scheduleWriteGuard(context);
+  const employeeGuard = scheduleEmployeeWriteGuard(context, 'request_row.user_id');
+  const declined = await db
     .prepare(
-      `UPDATE user_schedule_availability_requests
+      `UPDATE user_schedule_availability_requests AS request_row
        SET status = 'declined', manager_note = ?, updated_at = ?, resolved_at = ?, resolved_by_user_id = ?
-       WHERE id = ? AND business_id = ? AND status = 'pending'`
+       WHERE id = ? AND business_id = ? AND status = 'pending'
+         AND ${guard.sql} AND ${employeeGuard.sql}`
     )
-    .bind(managerNote, now, now, locals.userId, requestId, businessId)
+    .bind(managerNote, now, now, locals.userId, requestId, businessId, ...guard.values, ...employeeGuard.values)
     .run();
+  if (!declined.meta.changes) return fail(409, { error: 'That request changed or schedule access was revoked. Refresh and review it again.' });
 
   await recordOperationalEventBestEffort(
     db,
@@ -4855,7 +5027,8 @@ export async function saveScheduleWeekDraft(request: Request, locals: App.Locals
     }
   }
 
-  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
+  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId, context);
+  if (!week) return fail(409, { error: 'Schedule access changed. Reload before editing this week.' });
   const expectedDraftVersion = submittedDraftVersion ?? week.draftVersion;
   const now = Math.floor(Date.now() / 1000);
   const shiftUserIds = rows.map((row) => row.userId);
@@ -4896,6 +5069,7 @@ export async function saveScheduleWeekDraft(request: Request, locals: App.Locals
   );
 
   if (!saved) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
     return fail(409, { error: 'This schedule changed in another session. Reload before editing it again.' });
   }
 
@@ -5021,7 +5195,8 @@ async function saveScheduleWeekDraftFromForm(
     }
   }
 
-  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId ?? null, businessId);
+  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId ?? null, businessId, context);
+  if (!week) return { ok: false as const, failure: fail(409, { error: 'Schedule access changed. Reload before publishing.' }) };
   const expectedDraftVersion = submittedDraftVersion ?? week.draftVersion;
   const now = Math.floor(Date.now() / 1000);
   const shiftUserIds = rows.map((row) => row.userId);
@@ -5062,6 +5237,7 @@ async function saveScheduleWeekDraftFromForm(
   );
 
   if (!saved) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
     return {
       ok: false as const,
       failure: fail(409, { error: 'This schedule changed in another session. Reload before editing it again.' })
@@ -5087,6 +5263,8 @@ export async function createScheduleOpenShift(request: Request, locals: App.Loca
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
   if (!isCalendarDate(weekStart)) return fail(400, { error: 'Select a valid schedule week.' });
@@ -5124,11 +5302,15 @@ export async function createScheduleOpenShift(request: Request, locals: App.Loca
     return fail(400, { error: 'Invalid role for that department.' });
   }
 
-  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
+  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId, context);
+  if (!week) return fail(409, { error: 'Schedule access changed. Reload before adding the open shift.' });
   if (submittedDraftVersion !== null && submittedDraftVersion !== week.draftVersion) {
     return fail(409, { error: 'This schedule changed in another session. Reload before adding the open shift.' });
   }
-  await ensureScheduleDraftInitialized(db, week.id, businessId);
+  if (!await ensureScheduleDraftInitialized(db, week.id, businessId, context)) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
+    return fail(409, { error: 'Schedule access changed. Reload before adding the open shift.' });
+  }
   const maxSort = await db
     .prepare(
       `SELECT COALESCE(MAX(sort_order), -1) AS max_sort FROM schedule_draft_open_shifts WHERE week_id = ? AND shift_date = ? AND business_id = ?`
@@ -5137,14 +5319,15 @@ export async function createScheduleOpenShift(request: Request, locals: App.Loca
     .first<{ max_sort: number }>();
   const now = Math.floor(Date.now() / 1000);
   const writeToken = crypto.randomUUID();
+  const guard = scheduleWriteGuard(context);
   const results = await db.batch([
     db
       .prepare(
         `UPDATE schedule_weeks
          SET draft_write_token = ?
-         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL`
+         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL AND ${guard.sql}`
       )
-      .bind(writeToken, week.id, businessId, week.draftVersion),
+      .bind(writeToken, week.id, businessId, week.draftVersion, ...guard.values),
     db
       .prepare(
         `
@@ -5193,6 +5376,7 @@ export async function createScheduleOpenShift(request: Request, locals: App.Loca
       .bind(now, locals.userId, now, locals.userId, week.id, businessId, writeToken)
   ]);
   if (Number(results[0]?.meta?.changes ?? 0) !== 1) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
     return fail(409, { error: 'This schedule changed in another session. Reload before adding the open shift.' });
   }
 
@@ -5206,6 +5390,8 @@ export async function deleteScheduleOpenShift(request: Request, locals: App.Loca
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const id = String(form.get('open_shift_id') ?? '').trim();
   const submittedDraftVersion = parseScheduleDraftVersion(form);
@@ -5232,14 +5418,20 @@ export async function deleteScheduleOpenShift(request: Request, locals: App.Loca
 
   const now = Math.floor(Date.now() / 1000);
   const writeToken = crypto.randomUUID();
+  const guard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentWriteGuard(context, 'shift_scope.department');
   const results = await db.batch([
     db
       .prepare(
         `UPDATE schedule_weeks
          SET draft_write_token = ?
-         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL`
+         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL AND ${guard.sql}
+           AND EXISTS (SELECT 1 FROM schedule_draft_open_shifts shift_scope
+             WHERE shift_scope.id = ? AND shift_scope.week_id = ? AND shift_scope.business_id = ?
+               AND ${departmentGuard.sql})`
       )
-      .bind(writeToken, shift.week_id, businessId, shift.draft_version),
+      .bind(writeToken, shift.week_id, businessId, shift.draft_version, ...guard.values,
+        id, shift.week_id, businessId, ...departmentGuard.values),
     db
       .prepare(
         `
@@ -5336,7 +5528,10 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
   const week = payload
     ? await saveScheduleWeekDraftFromForm(db, form, locals, businessId, context)
     : await (async () => {
-        const existing = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
+        const existing = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId, context);
+        if (!existing) {
+          return { ok: false as const, failure: fail(409, { error: 'Schedule access changed. Reload before publishing.' }) };
+        }
         if (
           submittedDraftVersion !== null &&
           submittedDraftVersion !== existing.draftVersion
@@ -5346,7 +5541,10 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
             failure: fail(409, { error: 'This schedule changed in another session. Reload before publishing.' })
           };
         }
-        await ensureScheduleDraftInitialized(db, existing.id, businessId);
+        if (!await ensureScheduleDraftInitialized(db, existing.id, businessId, context)) {
+          await removeUnusedCreatedScheduleWeek(db, existing, businessId);
+          return { ok: false as const, failure: fail(409, { error: 'Schedule access changed. Reload before publishing.' }) };
+        }
         return { ok: true as const, week: existing };
       })();
   if (!week.ok) return week.failure;
@@ -5370,6 +5568,7 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
     departments
   );
   if (publishValidation.errors.length > 0) {
+    await removeUnusedCreatedScheduleWeek(db, week.week, businessId);
     return fail(400, {
       error: summarizePublishIssues('Cannot publish schedule: ', publishValidation.errors)
     });
@@ -5614,6 +5813,7 @@ export async function publishScheduleWeek(request: Request, locals: App.Locals) 
     publishPreparationStatements
   );
   if (Number(publishResults[0]?.meta?.changes ?? 0) !== 1) {
+    await removeUnusedCreatedScheduleWeek(db, week.week, businessId);
     return fail(409, { error: 'This schedule changed while it was being published. Reload and try again.' });
   }
   const publishedState = await db.prepare(`SELECT published_version, has_unpublished_changes FROM schedule_weeks WHERE id = ? AND business_id = ?`)
@@ -5698,11 +5898,15 @@ export async function copyPreviousScheduleWeek(request: Request, locals: App.Loc
     return fail(400, { error: copyError });
   }
 
-  const targetWeek = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
+  const targetWeek = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId, context);
+  if (!targetWeek) return fail(409, { error: 'Schedule access changed. Reload before copying the week again.' });
   if (submittedDraftVersion !== null && submittedDraftVersion !== targetWeek.draftVersion) {
     return fail(409, { error: 'This schedule changed in another session. Reload before copying the week again.' });
   }
-  await ensureScheduleDraftInitialized(db, targetWeek.id, businessId);
+  if (!await ensureScheduleDraftInitialized(db, targetWeek.id, businessId, context)) {
+    await removeUnusedCreatedScheduleWeek(db, targetWeek, businessId);
+    return fail(409, { error: 'Schedule access changed. Reload before copying the week again.' });
+  }
   const now = Math.floor(Date.now() / 1000);
   const copiedRows = toCopiedShiftInsertRows(scopedSourceShifts, previousWeekStart, weekStart);
 
@@ -5734,6 +5938,7 @@ export async function copyPreviousScheduleWeek(request: Request, locals: App.Loc
   );
 
   if (!copied) {
+    await removeUnusedCreatedScheduleWeek(db, targetWeek, businessId);
     return fail(409, { error: 'This schedule changed in another session. Reload before copying the week again.' });
   }
 
@@ -5748,18 +5953,20 @@ export async function saveScheduleAutofillPreference(request: Request, locals: A
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
-  const allDepartmentAccessFailure = await scheduleAllDepartmentAccessFailure(db, locals, businessId);
-  if (allDepartmentAccessFailure) return allDepartmentAccessFailure;
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  if (!context.scope.hasAllAccess) return fail(403, { error: 'All schedule departments are required for that change.' });
   const form = await request.formData();
   const enabled = String(form.get('autofill_new_weeks') ?? '').trim() === '1' ? 1 : 0;
   const now = Math.floor(Date.now() / 1000);
   const preferenceId = `default:${businessId}`;
+  const guard = scheduleWriteGuard(context);
 
-  await db
+  const saved = await db
     .prepare(
       `
       INSERT INTO schedule_preferences (id, autofill_new_weeks, updated_at, updated_by, business_id)
-      VALUES (?, ?, ?, ?, ?)
+      SELECT ?, ?, ?, ?, ? WHERE ${guard.sql}
       ON CONFLICT(id) DO UPDATE SET
         autofill_new_weeks = excluded.autofill_new_weeks,
         updated_at = excluded.updated_at,
@@ -5767,8 +5974,9 @@ export async function saveScheduleAutofillPreference(request: Request, locals: A
         business_id = excluded.business_id
       `
     )
-    .bind(preferenceId, enabled, now, locals.userId, businessId)
+    .bind(preferenceId, enabled, now, locals.userId, businessId, ...guard.values)
     .run();
+  if (!saved.meta.changes) return fail(409, { error: 'Schedule access changed. Refresh before updating schedule settings.' });
 
   return { success: true, message: enabled ? 'Autofill enabled.' : 'Autofill disabled.' };
 }
@@ -5780,8 +5988,9 @@ export async function saveScheduleLaborTargets(request: Request, locals: App.Loc
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
-  const allDepartmentAccessFailure = await scheduleAllDepartmentAccessFailure(db, locals, businessId);
-  if (allDepartmentAccessFailure) return allDepartmentAccessFailure;
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  if (!context.scope.hasAllAccess) return fail(403, { error: 'All schedule departments are required for that change.' });
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
   if (!isCalendarDate(weekStart)) return fail(400, { error: 'Select a valid schedule week.' });
@@ -5799,6 +6008,7 @@ export async function saveScheduleLaborTargets(request: Request, locals: App.Loc
   }
 
   const now = Math.floor(Date.now() / 1000);
+  const guard = scheduleWriteGuard(context);
   const statements: ReturnType<DB['prepare']>[] = [];
   const days = new Set<string>();
   for (const entry of parsed) {
@@ -5819,7 +6029,7 @@ export async function saveScheduleLaborTargets(request: Request, locals: App.Loc
           business_id, day_date, week_start, projected_sales, target_labor_percent,
           average_hourly_rate, updated_at, updated_by
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}
         ON CONFLICT(business_id, day_date) DO UPDATE SET
           week_start = excluded.week_start,
           projected_sales = excluded.projected_sales,
@@ -5837,11 +6047,17 @@ export async function saveScheduleLaborTargets(request: Request, locals: App.Loc
         targetLaborPercent,
         averageHourlyRate,
         now,
-        locals.userId
+        locals.userId,
+        ...guard.values
       )
     );
   }
-  if (statements.length > 0) await db.batch(statements);
+  if (statements.length > 0) {
+    const results = await db.batch(statements);
+    if (results.some(result => Number(result?.meta?.changes ?? 0) !== 1)) {
+      return fail(409, { error: 'Schedule access changed. Refresh before updating labor targets.' });
+    }
+  }
 
   return { success: true, message: 'Labor targets saved.' };
 }
@@ -5859,6 +6075,8 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
   if (!isCalendarDate(weekStart)) return fail(400, { error: 'Select a valid schedule week.' });
@@ -5870,7 +6088,7 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
     loadScheduleOpenShiftsForWeek(db, weekStart, businessId, { draft: true }),
     loadScheduleLaborTargets(db, weekStart, businessId)
   ]);
-  const departmentScope = await loadScheduleManagerDepartmentScope(db, locals, businessId);
+  const departmentScope = context.scope;
   const scopedShifts = schedule.shifts.filter((shift) => departmentScope.allowedSet.has(shift.department));
   const scopedOpenShifts = openShifts.filter((shift) => departmentScope.allowedSet.has(shift.department));
   if (scopedShifts.length === 0 && scopedOpenShifts.length === 0) {
@@ -5923,6 +6141,7 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
     id: crypto.randomUUID(),
     ...row
   }));
+  const guard = scheduleWriteGuard(context);
   const templateStatement = existingTemplate
     ? db
         .prepare(
@@ -5935,7 +6154,7 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
               average_hourly_rate = ?,
               updated_at = ?,
               created_by = ?
-          WHERE id = ? AND business_id = ?
+          WHERE id = ? AND business_id = ? AND ${guard.sql}
           `
         )
         .bind(
@@ -5947,7 +6166,8 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
           now,
           locals.userId,
           templateId,
-          businessId
+          businessId,
+          ...guard.values
         )
     : db
         .prepare(
@@ -5956,7 +6176,7 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
             id, name, department, labor_target_percent, projected_sales, average_hourly_rate,
             created_at, updated_at, created_by, business_id
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}
           `
         )
         .bind(
@@ -5969,14 +6189,15 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
           now,
           now,
           locals.userId,
-          businessId
+          businessId,
+          ...guard.values
         );
 
-  await db.batch([
+  const results = await db.batch([
     templateStatement,
     db
-      .prepare(`DELETE FROM schedule_template_shifts WHERE template_id = ? AND business_id = ?`)
-      .bind(templateId, businessId),
+      .prepare(`DELETE FROM schedule_template_shifts WHERE template_id = ? AND business_id = ? AND ${guard.sql}`)
+      .bind(templateId, businessId, ...guard.values),
     db
       .prepare(
         `
@@ -5998,10 +6219,12 @@ export async function saveScheduleTemplateFromWeek(request: Request, locals: App
           json_extract(item.value, '$.notes'),
           CAST(json_extract(item.value, '$.sortOrder') AS INTEGER), ?
         FROM json_each(?) AS item
+        WHERE ${guard.sql}
         `
       )
-      .bind(templateId, businessId, JSON.stringify(templateRows))
+      .bind(templateId, businessId, JSON.stringify(templateRows), ...guard.values)
   ]);
+  if (!results[0]?.meta?.changes) return fail(409, { error: 'Schedule access changed. Refresh before saving this template.' });
 
   return { success: true, message: 'Schedule template saved.' };
 }
@@ -6013,6 +6236,8 @@ export async function applyScheduleTemplateToWeek(request: Request, locals: App.
 
   await ensureScheduleSchema(db);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const weekStart = String(form.get('week_start') ?? '').trim() || getBusinessWeekStart(locals.businessTimeZone);
   if (!isCalendarDate(weekStart)) return fail(400, { error: 'Select a valid schedule week.' });
@@ -6094,11 +6319,15 @@ export async function applyScheduleTemplateToWeek(request: Request, locals: App.
   const assignmentError = await validateScheduleAssignments(db, assignedRows, businessId);
   if (assignmentError) return fail(400, { error: assignmentError });
 
-  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId);
+  const week = await getOrCreateScheduleWeek(db, weekStart, locals.userId, businessId, context);
+  if (!week) return fail(409, { error: 'Schedule access changed. Reload before applying the template.' });
   if (submittedDraftVersion !== null && submittedDraftVersion !== week.draftVersion) {
     return fail(409, { error: 'This schedule changed in another session. Reload before applying the template.' });
   }
-  await ensureScheduleDraftInitialized(db, week.id, businessId);
+  if (!await ensureScheduleDraftInitialized(db, week.id, businessId, context)) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
+    return fail(409, { error: 'Schedule access changed. Reload before applying the template.' });
+  }
   const now = Math.floor(Date.now() / 1000);
   const assignedInsertRows = templateRows
     .filter((row) => row.is_open !== 1 && row.user_id)
@@ -6131,14 +6360,15 @@ export async function applyScheduleTemplateToWeek(request: Request, locals: App.
     }));
   const rosterUserIds = Array.from(new Set(assignedInsertRows.map((row) => row.userId)));
   const writeToken = crypto.randomUUID();
+  const guard = scheduleWriteGuard(context);
   const statements: ReturnType<DB['prepare']>[] = [
     db
       .prepare(
         `UPDATE schedule_weeks
          SET draft_write_token = ?
-         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL`
+         WHERE id = ? AND business_id = ? AND draft_version = ? AND draft_write_token IS NULL AND ${guard.sql}`
       )
-      .bind(writeToken, week.id, businessId, week.draftVersion)
+      .bind(writeToken, week.id, businessId, week.draftVersion, ...guard.values)
   ];
 
   if (mode === 'replace') {
@@ -6293,6 +6523,7 @@ export async function applyScheduleTemplateToWeek(request: Request, locals: App.
 
   const results = await db.batch(statements);
   if (Number(results[0]?.meta?.changes ?? 0) !== 1) {
+    await removeUnusedCreatedScheduleWeek(db, week, businessId);
     return fail(409, { error: 'This schedule changed in another session. Reload before applying the template.' });
   }
 
@@ -6426,6 +6657,8 @@ export async function createScheduleRoleDefinition(request: Request, locals: App
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const department = String(form.get('department') ?? '').trim();
   const roleName = String(form.get('role_name') ?? '').trim();
@@ -6434,8 +6667,7 @@ export async function createScheduleRoleDefinition(request: Request, locals: App
   if (!isValidScheduleDepartment(department, departments)) {
     return fail(400, { error: 'Invalid schedule department.' });
   }
-  const departmentAccessFailure = await scheduleDepartmentAccessFailure(db, locals, businessId, department);
-  if (departmentAccessFailure) return departmentAccessFailure;
+  if (!context.scope.allowedSet.has(department)) return fail(403, { error: 'That schedule department is outside your access.' });
   if (!roleName) {
     return fail(400, { error: 'Role name is required.' });
   }
@@ -6467,18 +6699,22 @@ export async function createScheduleRoleDefinition(request: Request, locals: App
     .bind(department, businessId)
     .first<{ max_sort: number }>();
   const now = Math.floor(Date.now() / 1000);
-  await db
+  const guard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentValueWriteGuard(context, department);
+  const created = await db
     .prepare(
       `
       INSERT INTO schedule_role_definitions (
         id, department, role_name, sort_order, is_active, created_at, updated_at
         , business_id
       )
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+      SELECT ?, ?, ?, ?, 1, ?, ?, ? WHERE ${guard.sql} AND ${departmentGuard.sql}
       `
     )
-    .bind(crypto.randomUUID(), department, roleName, (maxSort?.max_sort ?? -1) + 1, now, now, businessId)
+    .bind(crypto.randomUUID(), department, roleName, (maxSort?.max_sort ?? -1) + 1, now, now, businessId,
+      ...guard.values, ...departmentGuard.values)
     .run();
+  if (!created.meta.changes) return fail(409, { error: 'Schedule access changed. Refresh before adding that role.' });
 
   return { success: true, message: 'Schedule role added.' };
 }
@@ -6491,8 +6727,9 @@ export async function createScheduleDepartment(request: Request, locals: App.Loc
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
-  const allDepartmentAccessFailure = await scheduleAllDepartmentAccessFailure(db, locals, businessId);
-  if (allDepartmentAccessFailure) return allDepartmentAccessFailure;
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  if (!context.scope.hasAllAccess) return fail(403, { error: 'All schedule departments are required for that change.' });
   const form = await request.formData();
   const departmentName = String(form.get('department_name') ?? '').trim();
 
@@ -6517,16 +6754,18 @@ export async function createScheduleDepartment(request: Request, locals: App.Loc
       return fail(400, { error: 'That department already exists.' });
     }
 
-    await db
+    const guard = scheduleWriteGuard(context);
+    const restored = await db
       .prepare(
         `
         UPDATE schedule_departments
         SET is_active = 1, updated_at = ?, business_id = ?
-        WHERE id = ?
+        WHERE id = ? AND business_id = ? AND ${guard.sql}
         `
       )
-      .bind(Math.floor(Date.now() / 1000), businessId, existing.id)
+      .bind(Math.floor(Date.now() / 1000), businessId, existing.id, businessId, ...guard.values)
       .run();
+    if (!restored.meta.changes) return fail(409, { error: 'Schedule access changed. Refresh before restoring that department.' });
 
     return { success: true, message: 'Department restored.' };
   }
@@ -6542,17 +6781,19 @@ export async function createScheduleDepartment(request: Request, locals: App.Loc
     .bind(businessId)
     .first<{ max_sort: number }>();
   const now = Math.floor(Date.now() / 1000);
-  await db
+  const guard = scheduleWriteGuard(context);
+  const created = await db
     .prepare(
       `
       INSERT INTO schedule_departments (
         id, name, sort_order, is_active, created_at, updated_at, business_id
       )
-      VALUES (?, ?, ?, 1, ?, ?, ?)
+      SELECT ?, ?, ?, 1, ?, ?, ? WHERE ${guard.sql}
       `
     )
-    .bind(crypto.randomUUID(), departmentName, (maxSort?.max_sort ?? -1) + 1, now, now, businessId)
+    .bind(crypto.randomUUID(), departmentName, (maxSort?.max_sort ?? -1) + 1, now, now, businessId, ...guard.values)
     .run();
+  if (!created.meta.changes) return fail(409, { error: 'Schedule access changed. Refresh before adding that department.' });
 
   return { success: true, message: 'Department added.' };
 }
@@ -6565,8 +6806,9 @@ export async function deleteScheduleDepartment(request: Request, locals: App.Loc
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
-  const allDepartmentAccessFailure = await scheduleAllDepartmentAccessFailure(db, locals, businessId);
-  if (allDepartmentAccessFailure) return allDepartmentAccessFailure;
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
+  if (!context.scope.hasAllAccess) return fail(403, { error: 'All schedule departments are required for that change.' });
   const form = await request.formData();
   const departmentName = String(form.get('department_name') ?? '').trim();
   if (!departmentName) return fail(400, { error: 'Missing department.' });
@@ -6627,45 +6869,41 @@ export async function deleteScheduleDepartment(request: Request, locals: App.Loc
     .bind(departmentName, businessId)
     .first<{ id: string }>();
 
-  if (existing) {
-    await db
-      .prepare(
-        `
-        UPDATE schedule_departments
-        SET is_active = 0, updated_at = ?, business_id = ?
-        WHERE id = ?
-        `
-      )
-      .bind(now, businessId, existing.id)
-      .run();
-  } else {
-    await db
-      .prepare(
-        `
-        INSERT INTO schedule_departments (
-          id, name, sort_order, is_active, created_at, updated_at, business_id
-        )
-        VALUES (?, ?, 999, 0, ?, ?, ?)
-        `
-      )
-      .bind(crypto.randomUUID(), departmentName, now, now, businessId)
-      .run();
-  }
-
-  await db
-    .prepare(
-      `
-      DELETE FROM schedule_role_definitions
-      WHERE department = ?
-        AND business_id = ?
-      `
-    )
-    .bind(departmentName, businessId)
-    .run();
-  await db
-    .prepare(`DELETE FROM user_schedule_departments WHERE department = ? AND business_id = ?`)
-    .bind(departmentName, businessId)
-    .run();
+  const scopeGuard = scheduleWriteGuard(context);
+  const noUsageGuard = `NOT EXISTS (SELECT 1 FROM schedule_shifts WHERE department = ? AND business_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM schedule_draft_shifts WHERE department = ? AND business_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM schedule_open_shifts WHERE department = ? AND business_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM schedule_draft_open_shifts WHERE department = ? AND business_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM schedule_template_shifts WHERE department = ? AND business_id = ?)
+    AND NOT EXISTS (SELECT 1 FROM schedule_templates WHERE department = ? AND business_id = ?)`;
+  const removed = await commitHrFileWrite(db, request, context.authority, {
+    sessionId: context.sessionId,
+    action: 'schedule_department_deleted',
+    createdAt: now,
+    metadata: { department: departmentName },
+    condition: `(${scopeGuard.sql})
+      AND EXISTS (SELECT 1 FROM schedule_departments WHERE id = ? AND business_id = ? AND is_active = 1)
+      AND ${noUsageGuard}`,
+    values: [...scopeGuard.values, existing?.id ?? '', businessId,
+      departmentName, businessId, departmentName, businessId, departmentName, businessId,
+      departmentName, businessId, departmentName, businessId, departmentName, businessId],
+    writes: (auditId) => [
+      ...(existing
+        ? [db.prepare(`UPDATE schedule_departments SET is_active = 0, updated_at = ?, business_id = ?
+            WHERE id = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+            .bind(now, businessId, existing.id, businessId, auditId)]
+        : [db.prepare(`INSERT INTO schedule_departments
+            (id, name, sort_order, is_active, created_at, updated_at, business_id)
+            SELECT ?, ?, 999, 0, ?, ?, ? WHERE ${hrFileWriteGuard}`)
+            .bind(crypto.randomUUID(), departmentName, now, now, businessId, auditId)]),
+      db.prepare(`DELETE FROM schedule_role_definitions WHERE department = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+        .bind(departmentName, businessId, auditId),
+      db.prepare(`DELETE FROM user_schedule_departments WHERE department = ? AND business_id = ? AND ${hrFileWriteGuard}`)
+        .bind(departmentName, businessId, auditId)
+    ]
+  });
+  if (removed === 'changed') return fail(409, { error: 'Schedule access or department data changed. Refresh before removing it.' });
+  if (removed !== 'saved') return fail(503, { error: 'The department change could not be saved.' });
 
   return { success: true, message: 'Department deleted.' };
 }
@@ -6678,6 +6916,8 @@ export async function deleteScheduleRoleDefinition(request: Request, locals: App
   await ensureScheduleSchema(db);
   await ensureTenantSchema(db, true);
   const businessId = requireBusinessId(locals);
+  const context = await scheduleWriteContext(db, locals, businessId);
+  if (!context) return fail(403, { error: 'Schedule access required.' });
   const form = await request.formData();
   const roleId = String(form.get('role_id') ?? '').trim();
   if (!roleId) return fail(400, { error: 'Missing role id.' });
@@ -6698,8 +6938,7 @@ export async function deleteScheduleRoleDefinition(request: Request, locals: App
   if (!role || !isValidScheduleDepartment(role.department, departments)) {
     return fail(404, { error: 'That schedule role could not be found.' });
   }
-  const departmentAccessFailure = await scheduleDepartmentAccessFailure(db, locals, businessId, role.department);
-  if (departmentAccessFailure) return departmentAccessFailure;
+  if (!context.scope.allowedSet.has(role.department)) return fail(403, { error: 'That schedule department is outside your access.' });
 
   const usageChecks = await Promise.all([
     db
@@ -6747,9 +6986,12 @@ export async function deleteScheduleRoleDefinition(request: Request, locals: App
     return fail(400, { error: `At least one ${role.department} role must remain.` });
   }
 
-  await db
-    .prepare(`DELETE FROM schedule_role_definitions WHERE id = ? AND business_id = ?`)
-    .bind(roleId, businessId)
+  const guard = scheduleWriteGuard(context);
+  const departmentGuard = scheduleDepartmentValueWriteGuard(context, role.department);
+  const deleted = await db
+    .prepare(`DELETE FROM schedule_role_definitions WHERE id = ? AND business_id = ? AND ${guard.sql} AND ${departmentGuard.sql}`)
+    .bind(roleId, businessId, ...guard.values, ...departmentGuard.values)
     .run();
+  if (!deleted.meta.changes) return fail(409, { error: 'Schedule access changed. Refresh before deleting that role.' });
   return { success: true, message: 'Schedule role deleted.' };
 }

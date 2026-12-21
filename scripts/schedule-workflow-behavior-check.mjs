@@ -92,6 +92,81 @@ await check('publication cannot commit after manager membership and session revo
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM schedule_shifts').get().n,0);assert.equal(events.length,0);
 });
 
+await check('first-week draft creation is rejected if manager authority changes before insert', async ({ db, save, shift, locals, sqlite }) => {
+  const prepare=db.prepare;let changed=false;db.prepare=sql=>{
+    if(!changed&&sql.includes('INSERT INTO schedule_weeks')){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}
+    return prepare(sql);
+  };
+  const result=await save([shift()],0,locals('manager'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM schedule_weeks').get().n,0);
+});
+
+await check('open shift initialization and creation reject manager authority revoked before commit', async ({ db, locals, request, sqlite, insert, now, weekStart, schedules }) => {
+  insert('schedule_weeks',{id:'a-open-week',week_start:weekStart,status:'draft',updated_at:now,updated_by:'a-owner',business_id:'a'});
+  const batch=db.batch;let changed=false;db.batch=async statements=>{
+    if(!changed){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}
+    return batch(statements);
+  };
+  const result=await schedules.createScheduleOpenShift(request(undefined,undefined,{shift_date:weekStart,department:'Kitchen',role:'Team',start_time:'09:00'}),locals('manager'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM schedule_draft_open_shifts').get().n,0);
+  assert.equal(sqlite.prepare('SELECT draft_initialized FROM schedule_weeks WHERE id=?').get('a-open-week').draft_initialized,0);
+});
+
+await check('availability approval rejects manager authority revoked at commit', async ({ db, locals, request, sqlite, insert, now, schedules }) => {
+  insert('user_schedule_availability_requests',{id:'a-availability-request',business_id:'a',user_id:'a-alice',availability_json:JSON.stringify(Array.from({length:7},(_,weekday)=>({weekday,isAvailable:true,startTime:'09:00',endTime:'17:00'}))),status:'pending',manager_note:'',created_at:now,updated_at:now});
+  const batch=db.batch;let changed=false;db.batch=async statements=>{
+    if(!changed){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}
+    return batch(statements);
+  };
+  const result=await schedules.approveScheduleAvailabilityRequest(request(undefined,undefined,{request_id:'a-availability-request'}),locals('manager'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare("SELECT status FROM user_schedule_availability_requests WHERE id='a-availability-request'").get().status,'pending');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM user_schedule_availability').get().n,0);
+});
+
+await check('schedule role creation rejects manager authority revoked at insert', async ({ db, locals, request, sqlite, now, schedules }) => {
+  const prepare=db.prepare;let changed=false;db.prepare=sql=>{
+    if(!changed&&sql.includes('INSERT INTO schedule_role_definitions')){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}
+    return prepare(sql);
+  };
+  const result=await schedules.createScheduleRoleDefinition(request(undefined,undefined,{department:'Kitchen',role_name:'Pastry'}),locals('manager'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM schedule_role_definitions WHERE business_id='a' AND role_name='Pastry'").get().n,0);
+});
+
+await check('employee time-off submission rejects a revoked tenant session at insert', async ({ db, locals, request, sqlite, schedules, weekStart }) => {
+  const prepare=db.prepare;let changed=false;db.prepare=sql=>{
+    if(!changed&&sql.includes('INSERT INTO user_schedule_time_off_requests')){changed=true;sqlite.exec("UPDATE sessions SET revoked_at=1 WHERE id='a-alice-session'");}
+    return prepare(sql);
+  };
+  const result=await schedules.createUserScheduleTimeOffRequest(request(undefined,undefined,{start_date:weekStart,end_date:weekStart,note:'fixture'}),locals('alice'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM user_schedule_time_off_requests').get().n,0);
+});
+
+await check('time-off approval rejects manager authority revoked at commit', async ({ db, locals, request, sqlite, insert, now, weekStart, schedules }) => {
+  insert('user_schedule_time_off_requests',{id:'a-time-off-request',business_id:'a',user_id:'a-alice',start_date:weekStart,end_date:weekStart,note:'fixture',status:'pending',manager_note:'',created_at:now,updated_at:now});
+  const prepare=db.prepare;let changed=false;db.prepare=sql=>{
+    if(!changed&&sql.includes('UPDATE user_schedule_time_off_requests AS request_row')){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-manager'; UPDATE sessions SET revoked_at=1 WHERE id='a-manager-session'");}
+    return prepare(sql);
+  };
+  const result=await schedules.approveScheduleTimeOffRequest(request(undefined,undefined,{request_id:'a-time-off-request'}),locals('manager'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare("SELECT status FROM user_schedule_time_off_requests WHERE id='a-time-off-request'").get().status,'pending');
+});
+
+await check('autofill setting rejects manager authority revoked at write', async ({ db, locals, request, sqlite, schedules }) => {
+  const prepare=db.prepare;let changed=false;db.prepare=sql=>{
+    if(!changed&&sql.includes('INSERT INTO schedule_preferences')){changed=true;sqlite.exec("UPDATE business_users SET is_active=0 WHERE business_id='a' AND user_id='a-owner'; UPDATE sessions SET revoked_at=1 WHERE id='a-owner-session'");}
+    return prepare(sql);
+  };
+  const result=await schedules.saveScheduleAutofillPreference(request(undefined,undefined,{autofill_new_weeks:'1'}),locals('owner'));
+  assert.equal(changed,true,JSON.stringify(result));assert.equal(result.status,409);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM schedule_preferences WHERE business_id='a'").get().n,0);
+});
+
 await check('concurrent first saves create one week and return a conflict instead of a SQL error', async ({ db, locals, save, shift, sqlite }) => {
   const racing = gateReads(db, sql => sql.includes('SELECT id, week_start, status, published_at, updated_at,') && sql.includes('FROM schedule_weeks'));
   const results = await Promise.allSettled([save([shift()], 0, locals('owner', 'a', racing)), save([shift({ notes: 'Second editor' })], 0, locals('owner', 'a', racing))]);

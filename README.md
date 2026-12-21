@@ -1,6 +1,6 @@
 # Crimini
 
-Crimini is a restaurant operations platform by NexusNorthSystems, LLC.
+Crimini is a restaurant operations platform by NexusNorthSystemsTech, LLC.
 
 ## Stack
 - SvelteKit / TypeScript

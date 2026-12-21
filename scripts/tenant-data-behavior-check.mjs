@@ -83,6 +83,33 @@ try {
   const documents = await load('src/routes/docs/+page.server.ts').load({ locals: { DB: db, businessId: 'a' } });
   assert.equal(documents.docs.length, 120);
   assert.ok(documents.docs.every(doc => doc.title === 'Document a' && !('content' in doc)));
+  const routeLocals = { DB: db, businessId: 'a', userId: 'a-0' };
+  for (const route of [
+    ['src/routes/lists/checklists/+page.server.ts', { slug: 'closing', title: 'Closing' }],
+    ['src/routes/lists/inventory/+page.server.ts', { slug: 'daily', title: 'Daily' }]
+  ]) {
+    const result = await load(route[0]).load({ locals: routeLocals });
+    assert.equal(result.sections.length, 1, `${route[0]} must return only the selected tenant's section`);
+    assert.equal(result.sections[0].slug, route[1].slug);
+    assert.equal(result.sections[0].title, route[1].title);
+  }
+  sqlite.prepare("UPDATE list_sections SET domain='orders', title='Daily Orders' WHERE id='list-a'").run();
+  const orderSections = await load('src/routes/lists/orders/+page.server.ts').load({ locals: routeLocals });
+  assert.deepEqual(orderSections.sections.map(section => ({ slug: section.slug, title: section.title })), [{ slug: 'daily', title: 'Daily Orders' }]);
+  sqlite.prepare("UPDATE list_sections SET domain='inventory', title='Daily' WHERE id='list-a'").run();
+  sqlite.prepare("UPDATE list_sections SET domain='preplists' WHERE id='list-a'").run();
+  const prepSections = await load('src/routes/lists/preplists/+page.server.ts').load({ locals: routeLocals });
+  assert.deepEqual(prepSections.sections.map(section => ({ slug: section.slug, title: section.title })), [{ slug: 'daily', title: 'Daily' }]);
+  sqlite.prepare("UPDATE list_sections SET domain='inventory' WHERE id='list-a'").run();
+  const recipeCategory = await load('src/routes/recipes/[category]/+page.server.ts').load({ locals: routeLocals,
+    params: { category: 'Kitchen' }, url: new URL('https://criminiops.com/recipes/Kitchen?q=rice') });
+  assert.equal(recipeCategory.recipes.length, 1);
+  assert.ok(recipeCategory.recipes.every(recipe => recipe.title === 'Recipe a'));
+  assert.equal(recipeCategory.query, 'rice');
+  const documentDetail = await load('src/routes/docs/[slug]/+page.server.ts').load({ locals: routeLocals, params: { slug: 'doc-0' } });
+  assert.equal(documentDetail.doc.title, 'Document a');
+  assert.equal(documentDetail.doc.content, 'Body omitted from library payload');
+  console.log('PASS actual list-category, recipe-category and document-detail loaders return selected-tenant rows only');
   assert.equal((await admin.loadAdminUsers(db, 'a')).length, 120);
   insert('list_items', { id: 'mismatched-list-child', business_id: 'b', section_id: 'list-a', content: 'PRIVATE B', created_at: now, updated_at: now });
   insert('checklist_items', { id: 'mismatched-check-child', business_id: 'b', section_id: 'check-a', content: 'PRIVATE B', created_at: now, updated_at: now });

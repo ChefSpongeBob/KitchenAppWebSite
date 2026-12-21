@@ -155,6 +155,30 @@ try {
   const beforeRetry = sqlite.prepare('SELECT COUNT(*) n FROM users').get().n;
   assert.equal((await register.actions.default(registerEvent(values))).status, 400);
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM users').get().n, beforeRetry);
+  const adminWelcome = load('src/routes/welcome/admin/+page.server.ts');
+  const userWelcome = load('src/routes/welcome/user/+page.server.ts');
+  const welcomeRouter = load('src/routes/welcome/+page.server.ts');
+  const ownerWelcomeLocals = { ...locals, businessName: 'Test a' };
+  const employeeWelcomeLocals = { ...ownerWelcomeLocals, userId: invited.id, businessRole: 'staff', businessPermissionTemplate: 'staff' };
+  assert.equal((await adminWelcome.load({ locals: ownerWelcomeLocals })).businessName, 'Test a');
+  await assert.rejects(userWelcome.load({ locals: ownerWelcomeLocals }), { location: '/welcome/admin' });
+  assert.equal((await userWelcome.load({ locals: employeeWelcomeLocals })).businessName, 'Test a');
+  await assert.rejects(adminWelcome.load({ locals: employeeWelcomeLocals }), { location: '/welcome/user' });
+  await assert.rejects(welcomeRouter.load({ locals: ownerWelcomeLocals, url: new URL('https://criminiops.com/welcome') }), { location: '/welcome/admin' });
+  await assert.rejects(welcomeRouter.load({ locals: employeeWelcomeLocals, url: new URL('https://criminiops.com/welcome?variant=admin') }), { location: '/welcome/admin' });
+  await assert.rejects(adminWelcome.actions.complete({ locals: ownerWelcomeLocals }), { location: '/admin?guided=1' });
+  await assert.rejects(userWelcome.actions.complete({ locals: employeeWelcomeLocals }), { location: '/app?guided=1' });
+  assert.equal(sqlite.prepare('SELECT welcome_tour_variant FROM user_preferences WHERE user_id=?').get('owner-a').welcome_tour_variant, 'admin');
+  assert.equal(sqlite.prepare('SELECT welcome_tour_variant FROM user_preferences WHERE user_id=?').get(invited.id).welcome_tour_variant, 'user');
+  const registrationWelcome = load('src/routes/register/welcome/+page.server.ts');
+  const registeredWelcome = await registrationWelcome.load({ locals: { DB: db, userId: invited.id, businessId: 'a', businessName: 'Test a', env: {
+    APP_STORE_DOWNLOAD_URL: 'https://apps.apple.com/app/example', GOOGLE_PLAY_DOWNLOAD_URL: 'javascript:alert(1)'
+  } }, url: new URL('https://criminiops.com/register/welcome?onboarding=1') });
+  assert.equal(registeredWelcome.displayName, 'Invited Person');
+  assert.equal(registeredWelcome.onboardingRequired, true);
+  assert.equal(registeredWelcome.appStoreUrl, 'https://apps.apple.com/app/example');
+  assert.equal(registeredWelcome.googlePlayUrl, null, 'Store links from environment must remain HTTPS-only');
+  console.log('PASS actual welcome/registration routes: role destinations, forced-variant resistance, completion persistence and safe store URLs');
   assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
   console.log('PASS real invite registration: retained fields on validation, profile hydration, one tenant/membership/packet, one-use invite and retry safety');
 } finally { test.close(); }
