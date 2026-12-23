@@ -225,7 +225,8 @@ expect('src/routes/api/billing/native-purchase/+server.ts', 'native purchase req
   source.includes('canManageBilling(locals.businessRole') &&
   source.includes('readStoreProduct(locals.DB, store, productId)') &&
   source.includes('verifyStorePurchase(env') &&
-  source.includes("verification.verified && verification.status === 'active'") &&
+    source.includes('verification.verified &&') &&
+    source.includes("verification.status === 'active' || verification.status === 'grace_period'") &&
   source.includes('activateVerifiedStoreEntitlement') &&
   source.includes('applyVerifiedEntitlementsToBusiness') &&
   !source.includes('convertBusinessToPaid(')

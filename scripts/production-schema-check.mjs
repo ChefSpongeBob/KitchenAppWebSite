@@ -75,11 +75,6 @@ expect('src/routes/api/internal/schema-readiness/+server.ts', 'schema readiness 
   source.includes('idx_schedule_departments_business_active_order')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'deploy playbook includes schema verification', (source) =>
-  source.includes('npm run test:production-schema') &&
-  source.includes('npm run schema:readiness:prod')
-);
-
 expectNoRouteSchemaMutation();
 
 const failed = checks.filter((check) => !check.ok);

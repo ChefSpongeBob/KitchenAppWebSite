@@ -10,8 +10,6 @@ Crimini is a restaurant operations platform by NexusNorthSystemsTech, LLC.
 - Capacitor Android/iOS clients
 
 ## Project Status
-- The single completion checklist, current cursor, launch blockers and validation needs are in `docs/PROJECT_HANDOFF.md`.
-- `docs/DB_ROUTE_INVENTORY.md` is the database/routing reference, not a separate task list.
 - Firmware setup instructions are in `firmware/arduino/README.md`.
 
 ## Development

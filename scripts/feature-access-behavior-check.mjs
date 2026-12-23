@@ -5,6 +5,7 @@ import { createTestD1, loadServerModules, formRequest, serializeTestCookie } fro
 const test = createTestD1();
 const { sqlite, db } = test;
 const now = Math.floor(Date.now() / 1000);
+const excludeTemperature = process.argv.includes('--exclude-temperature');
 const logs = { logOperationalEvent() {}, logOperationalError() {} };
 const load = loadServerModules({ '#lib/server/observability.ts': logs });
 function insert(table, row) {
@@ -42,20 +43,33 @@ try {
       insert('item_attachments', { id: `${kind}-${business}`, business_id: business, source_type: 'list_item', source_item_id: `item-${business}`, target_type: kind === 'recipe' ? 'recipe' : 'document',
         target_id: kind === 'recipe' ? (business === 'a' ? '1' : '2') : `${kind}-${business}`, created_at: now });
     }
+    insert('documents', { id: `about-${business}`, business_id: business, slug: 'about', title: `About ${business}`, section: 'Docs', category: 'Kitchen',
+      content: `Workspace details ${business}`, is_active: 1, created_at: now, updated_at: now });
   }
-  definitions.TEMPERATURE_MONITORING_RELEASED = false;
-  for (const role of ['owner', 'manager', 'staff', 'external']) {
-    assert.equal(definitions.canRoleAccessFeature('all', role, 'temps'), false);
-    assert.equal(definitions.canRoleAccessFeature('all', role, 'lists'), true);
+  if (!excludeTemperature) {
+    definitions.TEMPERATURE_MONITORING_RELEASED = false;
+    for (const role of ['owner', 'manager', 'staff', 'external']) {
+      assert.equal(definitions.canRoleAccessFeature('all', role, 'temps'), false);
+      assert.equal(definitions.canRoleAccessFeature('all', role, 'lists'), true);
+    }
+    await setModes({ temps: 'admin' });
+    const matrix = load('src/routes/admin/feature-matrix/+page.server.ts');
+    const visibleFeatures = (await matrix.load({ locals: await locals() })).features;
+    assert.equal(visibleFeatures.some((feature) => feature.key === 'temps'), false);
+    const matrixFields = Object.fromEntries(visibleFeatures.map((feature) => [`feature_${feature.key}`, feature.mode]));
+    assert.equal((await matrix.actions.save({ request: formRequest(matrixFields), locals: await locals() })).success, true);
+    assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'off');
+    assert.equal(sqlite.prepare("SELECT mode FROM app_feature_flags_business WHERE business_id='a' AND feature_key='temps'").get().mode, 'admin');
   }
-  await setModes({ temps: 'admin' });
-  const matrix = load('src/routes/admin/feature-matrix/+page.server.ts');
-  const visibleFeatures = (await matrix.load({ locals: await locals() })).features;
-  assert.equal(visibleFeatures.some((feature) => feature.key === 'temps'), false);
-  const matrixFields = Object.fromEntries(visibleFeatures.map((feature) => [`feature_${feature.key}`, feature.mode]));
-  assert.equal((await matrix.actions.save({ request: formRequest(matrixFields), locals: await locals() })).success, true);
-  assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'off');
-  assert.equal(sqlite.prepare("SELECT mode FROM app_feature_flags_business WHERE business_id='a' AND feature_key='temps'").get().mode, 'admin');
+  const aboutRoute = load('src/routes/app/about/+page.server.ts');
+  const documentRoute = load('src/routes/docs/[slug]/+page.server.ts');
+  const aboutA = await aboutRoute.load({ locals: await locals('a') });
+  const documentA = await documentRoute.load({ locals: await locals('a'), params: { slug: 'document' } });
+  assert.equal(aboutA.doc.title, 'About a');
+  assert.equal(documentA.doc.title, 'document a');
+  assert.doesNotMatch(JSON.stringify({ ...aboutA, ...documentA }), /Workspace details b|document secret b/);
+  await assert.rejects(documentRoute.load({ locals: await locals('a'), params: { slug: 'menu' } }), { status: 404 },
+    'Menu files must not be exposed through the document-detail route');
   insert('users', { id: 'staff-a', email: 'staff-a@example.invalid', email_normalized: 'staff-a@example.invalid', created_at: now, updated_at: now });
   insert('business_users', { business_id: 'a', user_id: 'staff-a', role: 'staff', permission_template: 'staff', created_at: now, updated_at: now });
   insert('employee_role_permissions', { business_id: 'a', user_id: 'staff-a', permission_key: 'manage_devices', is_enabled: 1, updated_at: now });
@@ -65,8 +79,10 @@ try {
   insert('business_position_permissions', { business_id: 'a', position_id: 'position-a', permission_key: 'manage_devices', is_enabled: 1, updated_at: now });
   assert.equal((await admin.updateBusinessPosition(formRequest({ position_id: 'position-a', name: 'Cook', account_type: 'staff' }), await locals())).success, true);
   assert.equal(sqlite.prepare("SELECT is_enabled FROM business_position_permissions WHERE business_id='a' AND position_id='position-a' AND permission_key='manage_devices'").get().is_enabled, 1);
-  definitions.TEMPERATURE_MONITORING_RELEASED = true;
-  assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'admin');
+  if (!excludeTemperature) {
+    definitions.TEMPERATURE_MONITORING_RELEASED = true;
+    assert.equal((await features.loadAppFeatureModes(db, 'a')).temps, 'admin');
+  }
   assert.equal((await attachments.loadItemAttachmentsForItems(db, 'a', 'list_item', ['item-a'])).get('item-a').length, 3);
   for (const [feature, kind] of [['recipes', 'recipe'], ['documents', 'document'], ['menus', 'menu']]) {
     await setModes({ ...definitions.defaultAppFeatureModes, [feature]: 'off' });
@@ -86,6 +102,8 @@ try {
     }
     await forbidden(async () => attachments.deleteItemAttachment(formRequest({ id: `${kind}-a` }), await locals()));
     if (kind !== 'recipe') {
+      if (kind === 'document') assert.equal((await aboutRoute.load({ locals: await locals() })).doc, null,
+        'Disabling Documents also removes the About document payload');
       const reads = bucketReads.length;
       assert.equal((await getMedia(kind)).status, 403);
       assert.equal(bucketReads.length, reads, 'Disabled files must be rejected before R2 is read');
@@ -111,17 +129,24 @@ try {
   }
   await setModes(Object.fromEntries(Object.keys(definitions.defaultAppFeatureModes).map(key => [key, 'off'])));
   for (const role of ['owner', 'admin', 'manager', 'staff', 'hr', 'external', 'consultant']) {
-    for (const feature of definitions.appFeatureDefinitions) assert.equal(definitions.canRoleAccessFeature('off', role, feature.key, role), false);
+    for (const feature of definitions.appFeatureDefinitions) {
+      if (excludeTemperature && feature.key === 'temps') continue;
+      assert.equal(definitions.canRoleAccessFeature('off', role, feature.key, role), false);
+    }
   }
   await forbidden(async () => creator.load({ locals: await locals(), url: new URL('https://criminiops.com/admin/creator?editor=category') }));
-  assert.deepEqual(await load('src/lib/server/temperatureMonitoring.ts').processTemperatureStaleAlerts(db, 'a'), { processed: 0 });
-  const gateway = await load('src/lib/server/iotIngest.ts').provisionIoTDevice(db, { businessId: 'a', deviceType: 'sensor_gateway', externalDeviceId: 'fixture-gateway', displayName: 'Fixture' });
-  const upload = await load('src/routes/api/temps/+server.ts').POST({ locals: await locals(), url: new URL('https://criminiops.com/api/temps'), request: new Request('https://criminiops.com/api/temps', {
-    method: 'POST', headers: { 'x-device-id': 'fixture-gateway', 'x-device-key': gateway.deviceKey, 'content-type': 'application/json' }, body: '{"gateway_status":true}'
-  }) });
-  assert.equal(upload.status, 403, 'Even an authenticated gateway cannot upload when Temps is Off');
+  if (!excludeTemperature) {
+    assert.deepEqual(await load('src/lib/server/temperatureMonitoring.ts').processTemperatureStaleAlerts(db, 'a'), { processed: 0 });
+    const gateway = await load('src/lib/server/iotIngest.ts').provisionIoTDevice(db, { businessId: 'a', deviceType: 'sensor_gateway', externalDeviceId: 'fixture-gateway', displayName: 'Fixture' });
+    const upload = await load('src/routes/api/temps/+server.ts').POST({ locals: await locals(), url: new URL('https://criminiops.com/api/temps'), request: new Request('https://criminiops.com/api/temps', {
+      method: 'POST', headers: { 'x-device-id': 'fixture-gateway', 'x-device-key': gateway.deviceKey, 'content-type': 'application/json' }, body: '{"gateway_status":true}'
+    }) });
+    assert.equal(upload.status, 403, 'Even an authenticated gateway cannot upload when Temps is Off');
+  }
   assert.equal((await load('src/routes/reports/+page.server.ts').load({ locals: await locals() })).canViewTodoLog, true);
-  console.log('PASS feature Off denies Creator actions, hidden payloads, existing attachments, direct files, sensor processing and related report routing without changing another tenant');
+  console.log(excludeTemperature
+    ? 'PASS non-temperature feature Off: Creator actions, hidden payloads, existing attachments, direct files and tenant isolation'
+    : 'PASS feature Off denies Creator actions, hidden payloads, existing attachments, direct files, sensor processing and related report routing without changing another tenant');
 
   // Use the actual request guard and session/membership SQL, not a mocked permission decision.
   const token = 'isolated-feature-policy-session';
@@ -145,9 +170,11 @@ try {
     if (response.status === 303) assert.ok(response.headers.get('location'));
     return { resolved, event, response, cookies: values };
   };
-  const gatedPaths = ['/schedule', '/my-schedule', '/admin/schedule', '/admin/schedule/settings', '/todo', '/todo/log', '/whiteboard', '/api/whiteboard', '/temper', '/api/temps', '/admin/sensors',
-    '/lists', '/lists/preplists/daily', '/recipes', '/docs', '/menu', '/specials', '/vendors', '/admin/vendors', '/conversions', '/tools/food-cost', '/tools/safety-healthcode', '/tools/waste',
-    '/reports/lists', '/reports/lists.csv', '/reports/schedule', '/reports/schedule.csv', '/reports/requests', '/reports/requests.csv', '/reports/temperature', '/reports/temperature.csv', '/reports/waste', '/reports/waste.csv'];
+  const gatedPaths = ['/schedule', '/my-schedule', '/admin/schedule', '/admin/schedule/settings', '/todo', '/todo/log', '/whiteboard', '/api/whiteboard',
+    '/lists', '/lists/checklists/closing', '/lists/inventory/daily', '/lists/orders/daily', '/lists/preplists/daily',
+    '/recipes', '/recipes/Kitchen', '/docs', '/docs/document', '/menu', '/specials', '/vendors', '/admin/vendors', '/conversions', '/tools/food-cost', '/tools/safety-healthcode', '/tools/waste',
+    '/reports/lists', '/reports/lists.csv', '/reports/schedule', '/reports/schedule.csv', '/reports/requests', '/reports/requests.csv', '/reports/waste', '/reports/waste.csv'];
+  if (!excludeTemperature) gatedPaths.push('/temper', '/api/temps', '/admin/sensors', '/reports/temperature', '/reports/temperature.csv');
   for (const path of gatedPaths) {
     assert.equal((await probe(path)).resolved, false, `${path} must be denied when Off`);
     // Gateway POST authenticates in its own handler, exercised above, rather than the browser guard.
@@ -155,12 +182,14 @@ try {
   }
   for (const path of ['/app', '/admin', '/admin/feature-matrix', '/admin/onboarding', '/settings', '/reports/onboarding']) assert.equal((await probe(path)).resolved, true, path);
   await setModes(definitions.defaultAppFeatureModes);
-  const hookFeatures = hookLoad('src/lib/features/appFeatures.ts');
-  hookFeatures.TEMPERATURE_MONITORING_RELEASED = false;
-  for (const path of ['/temper', '/api/temps', '/admin/sensors', '/reports/temperature', '/reports/temperature.csv']) {
-    assert.equal((await probe(path)).resolved, false, `${path} must remain unavailable while pending`);
+  if (!excludeTemperature) {
+    const hookFeatures = hookLoad('src/lib/features/appFeatures.ts');
+    hookFeatures.TEMPERATURE_MONITORING_RELEASED = false;
+    for (const path of ['/temper', '/api/temps', '/admin/sensors', '/reports/temperature', '/reports/temperature.csv']) {
+      assert.equal((await probe(path)).resolved, false, `${path} must remain unavailable while pending`);
+    }
+    hookFeatures.TEMPERATURE_MONITORING_RELEASED = true;
   }
-  hookFeatures.TEMPERATURE_MONITORING_RELEASED = true;
   for (const path of gatedPaths) assert.equal((await probe(path)).resolved, true, `${path} should be restored when enabled`);
   const routePaths = new Set();
   function inventory(directory = 'src/routes') {
@@ -191,6 +220,7 @@ try {
   }
   // This account-rights shell is public; its data and every mutation require live authority.
   const publicPages = new Set(['/', '/about', '/account-deletion', '/ownership-transfer', '/billing-terms', '/features', '/how-it-works', '/pricing', '/privacy', '/support', '/terms']);
+  const deferredTemperatureRoutes = new Set(['/temper', '/api/temps', '/admin/sensors', '/reports/temperature', '/reports/temperature.csv']);
   for (const path of ['/account-deletion', '/ownership-transfer']) {
     const { response } = await probe(path, { anonymous: true, responseHeaders: { 'referrer-policy': 'no-referrer', 'cache-control': 'private, no-store' } });
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer', 'Global defaults cannot weaken a private confirmation policy');
@@ -199,7 +229,10 @@ try {
   assert.equal((await probe('/login?lifecycle=%2Fownership-transfer%3Fbusiness%3Da', { anonymous: true })).response.headers.get('referrer-policy'), 'no-referrer');
   const publicService = path => /^\/api\/internal\//.test(path) || /^\/api\/billing\/(app-store-notifications|google-play-notifications)$/.test(path);
   let protectedRoutes = 0;
+  let checkedRoutes = 0;
   for (const path of routePaths) {
+    if (excludeTemperature && deferredTemperatureRoutes.has(path)) continue;
+    checkedRoutes++;
     const publicPath = publicPages.has(path) || /^\/(login|logout|register|forgot-password|reset-password)(\/|$)/.test(path) || publicService(path);
     assert.equal((await probe(path, { anonymous: true })).resolved, publicPath, `Anonymous route policy: ${path}`);
     if (!publicPath) {
@@ -207,7 +240,7 @@ try {
       assert.equal((await probe(path)).resolved, !path.startsWith('/staff'), `Restaurant ownership never grants Staff access: ${path}`);
     }
   }
-  console.log(`PASS actual filesystem route inventory: ${routePaths.size} pages/endpoints classified, ${protectedRoutes} protected routes deny anonymous access, restaurant owner still denied Staff`);
+  console.log(`PASS actual filesystem route inventory: ${checkedRoutes} pages/endpoints classified${excludeTemperature ? ` (${routePaths.size - checkedRoutes} deferred temperature routes excluded)` : ''}, ${protectedRoutes} protected routes deny anonymous access, restaurant owner still denied Staff`);
   assert.equal((await probe('/admin', { anonymous: true })).resolved, false);
   assert.equal((await probe('/app', { business: 'b' })).event.locals.businessId, 'a', 'A tampered cookie must not select an unauthorized tenant');
   insert('business_users', { business_id: 'b', user_id: 'owner-a', role: 'staff', permission_template: 'staff', created_at: now, updated_at: now });

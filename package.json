@@ -63,11 +63,13 @@
 		"test:native-push": "node ./scripts/native-push-check.mjs && node ./scripts/native-push-preference-behavior-check.mjs && node ./scripts/native-push-preference-runtime-check.mjs",
 		"test:temperature-monitoring": "node ./scripts/temperature-monitoring-check.mjs",
 		"test:tenant-isolation": "node ./scripts/tenant-isolation-check.mjs && node ./scripts/tenant-data-behavior-check.mjs && node ./scripts/feature-access-behavior-check.mjs && node ./scripts/content-storage-behavior-check.mjs && node ./scripts/client-resource-behavior-check.mjs",
+		"test:tenant-isolation:non-temperature": "node ./scripts/tenant-isolation-check.mjs && node ./scripts/tenant-data-behavior-check.mjs && node ./scripts/feature-access-behavior-check.mjs --exclude-temperature && node ./scripts/content-storage-behavior-check.mjs && node ./scripts/client-resource-behavior-check.mjs",
 		"test:db-governance": "node ./scripts/db-governance-check.mjs",
 		"test:iot-device-auth": "node ./scripts/iot-device-auth-check.mjs",
 		"test:media-access": "node ./scripts/media-access-check.mjs && node ./scripts/document-media-cleanup-retry-check.mjs",
 		"test:production-schema": "node ./scripts/production-schema-check.mjs",
 		"test:report-exports": "node ./scripts/report-export-check.mjs && node ./scripts/report-behavior-check.mjs && node ./scripts/temperature-history-behavior-check.mjs && node ./scripts/temperature-history-runtime-check.mjs",
+		"test:report-exports:non-temperature": "node ./scripts/report-behavior-check.mjs --exclude-temperature",
 		"test:scale-performance": "node ./scripts/scale-performance-check.mjs && node ./scripts/schedule-read-resource-check.mjs && node ./scripts/route-resource-behavior-check.mjs && node ./scripts/workspace-intent-behavior-check.mjs",
 		"test:auth-abuse": "node ./scripts/auth-abuse-check.mjs && node ./scripts/auth-lifecycle-behavior-check.mjs && node ./scripts/auth-lifecycle-runtime-check.mjs && node ./scripts/employee-removal-behavior-check.mjs && node ./scripts/turnstile-behavior-check.mjs",
 		"test:hr-onboarding": "node ./scripts/i9-inspection-check.mjs && node ./scripts/i9-inspection-runtime-check.mjs && node ./scripts/hr-onboarding-check.mjs && node ./scripts/hr-upload-validation-check.mjs && node ./scripts/registration-behavior-check.mjs && node ./scripts/registration-runtime-check.mjs && node ./scripts/hr-packet-behavior-check.mjs && node ./scripts/hr-packet-runtime-check.mjs && node ./scripts/hr-file-behavior-check.mjs && node ./scripts/hr-file-runtime-check.mjs && node ./scripts/hr-lifecycle-behavior-check.mjs && node ./scripts/hr-lifecycle-runtime-check.mjs && node ./scripts/schedule-role-access-behavior-check.mjs && node ./scripts/schedule-role-access-runtime-check.mjs && node ./scripts/schedule-role-access-ui-check.mjs && node ./scripts/multi-restaurant-behavior-check.mjs && node ./scripts/multi-restaurant-runtime-check.mjs && node ./scripts/hr-record-history-check.mjs && node ./scripts/hr-record-history-runtime-check.mjs",
@@ -112,6 +114,7 @@
 		"test:account-lifecycle": "node ./scripts/account-lifecycle-behavior-check.mjs && node ./scripts/account-lifecycle-runtime-check.mjs && node ./scripts/record-holds-check.mjs && npm run test:account-closure"
 	},
 	"devDependencies": {
+		"@capacitor/cli": "8.4.3",
 		"@sveltejs/adapter-cloudflare": "8.0.2",
 		"@sveltejs/adapter-static": "4.0.1",
 		"@sveltejs/kit": "3.1.1",
@@ -122,12 +125,11 @@
 		"svelte": "5.57.3",
 		"svelte-check": "4.7.7",
 		"typescript": "6.0.3",
-		"vite": "8.3.5",
+		"vite": "8.4.5",
 		"wrangler": "4.156.0"
 	},
 	"dependencies": {
 		"@capacitor/android": "8.4.3",
-		"@capacitor/cli": "8.4.3",
 		"@capacitor/core": "8.4.3",
 		"@capacitor/filesystem": "8.1.5",
 		"@capacitor/ios": "8.4.3",
@@ -146,6 +148,7 @@
 		"esbuild": "^0.28.1",
 		"undici": "^7.28.0",
 		"ws": "^8.23.2",
-		"deepmerge": "$deepmerge"
+		"deepmerge": "$deepmerge",
+		"plist": "5.0.1"
 	}
 }

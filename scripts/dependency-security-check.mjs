@@ -73,6 +73,19 @@ assert.deepEqual(merge(null, { nested: { ok: 1 } }), { nested: { ok: 1 } });
 console.log('PASS Vite config array replacement, nested merges, cloning, symbols, dates, regex, callbacks and custom options stay compatible');
 
 const capacitorRequire = createRequire(resolve('node_modules/@capacitor/cli/package.json'));
+const projectPackage = JSON.parse(readFileSync('package.json', 'utf8'));
+const vitePackage = JSON.parse(readFileSync('node_modules/vite/package.json', 'utf8'));
+assert.equal(projectPackage.devDependencies.vite, '8.4.5', 'Keep the reviewed patched Vite release pinned');
+assert.equal(vitePackage.version, projectPackage.devDependencies.vite, 'Installed Vite must match the reviewed direct dependency');
+const plistPackage = JSON.parse(readFileSync('node_modules/plist/package.json', 'utf8'));
+assert.equal(projectPackage.overrides?.plist, '5.0.1', 'Keep the patched Capacitor plist parser pinned');
+assert.equal(plistPackage.version, projectPackage.overrides.plist, 'All Capacitor consumers must resolve the patched plist version');
+const plist = capacitorRequire('plist');
+assert.equal(typeof plist.parse, 'function');
+assert.equal(typeof plist.build, 'function');
+assert.deepEqual(plist.parse(plist.build({ CFBundleName: 'Crimini' })), { CFBundleName: 'Crimini' },
+  'The patched ESM plist API must remain compatible through Capacitor’s CommonJS CLI imports');
+console.log('PASS pinned patched Vite and Capacitor plist versions and CommonJS-compatible plist API');
 const rimrafPackage = JSON.parse(readFileSync(capacitorRequire.resolve('rimraf/package.json'), 'utf8'));
 assert.equal(rimrafPackage.version, '6.1.4');
 assert.equal(typeof capacitorRequire('rimraf').rimraf.sync, 'function', 'Keep Capacitor iOS cleanup API');

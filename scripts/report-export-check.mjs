@@ -122,11 +122,6 @@ expect('src/routes/todo/log/+page.svelte', 'ToDo history uses the current report
   source.includes('history-row') && source.includes('ReportToolbar') && !source.includes('DashboardCard')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'handoff tracks reports/export launch work', (source) =>
-  source.includes('8. Reports and exports') &&
-  source.includes('spreadsheet-safe CSVs')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

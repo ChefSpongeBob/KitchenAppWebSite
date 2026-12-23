@@ -248,10 +248,6 @@ expect('src/routes/api/documents/media/[...key]/+server.ts', 'ordinary documents
   source.includes('object.size > 15 * 1024 * 1024') && source.includes("crypto.subtle.digest('SHA-256', checkedI9Bytes)")
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'scale readiness notes exist', (source) =>
-  source.includes('Scale/performance static checks pass') && source.includes('Remaining Launch Work')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

@@ -134,12 +134,6 @@ expect('src/lib/server/storeBilling.ts', 'store purchase events feed operational
   source.includes('recordOperationalEventBestEffort')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'handoff tracks operational event phase', (source) =>
-  source.includes('3. Email and operational events') &&
-  source.includes('Process operational events and confirm recipients are correct') &&
-  source.includes('Remaining Launch Work')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

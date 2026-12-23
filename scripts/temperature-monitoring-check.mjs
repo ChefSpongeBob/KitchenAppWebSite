@@ -372,13 +372,6 @@ expect('package.json', 'static suite includes temperature monitoring check', (so
   source.includes('temperature-monitoring-check.mjs')
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'handoff tracks Phase 5 temperature pass', (source) =>
-  source.includes('Temperature hardware uses separate Arduino sketches') &&
-  source.includes('Phase 5 hardware pass') &&
-  source.includes('Phase 5 remaining needs') &&
-  source.includes('sensor ingest')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

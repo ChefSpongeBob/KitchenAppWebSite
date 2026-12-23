@@ -9,6 +9,7 @@ const reports = load('src/lib/server/reports.ts');
 const policy = load('src/lib/server/reporting.ts');
 const checklists = load('src/lib/server/checklistHistory.ts');
 const now = Math.floor(Date.now() / 1000);
+const excludeTemperature = process.argv.includes('--exclude-temperature');
 const params = { start: '2026-01-01', end: '2027-12-31' };
 const locals = { DB: db, businessId: 'a', userId: 'a', businessRole: 'owner', businessPermissionTemplate: 'owner', businessTimeZone: 'UTC' };
 function insert(table, row) {
@@ -116,6 +117,11 @@ try {
   assert.match(requests.rows[0].detail,/Sunday: Unavailable/);
   assert.equal(requests.rows[0].manager_note,'Reviewed a');
   assert.ok(!JSON.stringify(requests).includes('availability_json'));
+  const requestPage = load('src/routes/reports/requests/+page.server.ts');
+  const requestPageData = await requestPage.load({ locals, url: new URL(`https://criminiops.com/reports/requests?start=${params.start}&end=${params.end}`) });
+  assert.deepEqual(requestPageData.rows, requests.rows, 'The protected request page returns the same selected-tenant report as its helper');
+  await assert.rejects(requestPage.load({ locals: { ...locals, businessRole: 'staff', businessPermissionTemplate: 'staff', businessCapabilities: [] },
+    url: new URL('https://criminiops.com/reports/requests') }), { location: '/app' });
   for(const [businessRole,businessPermissionTemplate] of [['owner','owner'],['manager','foh_manager'],['manager','hr_manager'],['external','consultant']]) {
     const response = await csv('requests','',{businessRole,businessPermissionTemplate});
     const content = await response.text();
@@ -125,6 +131,29 @@ try {
   sqlite.prepare("UPDATE user_schedule_availability_requests SET availability_json='invalid' WHERE business_id='a'").run();
   assert.equal((await reports.loadScheduleRequestsReport(db,'a',params)).rows[0].detail,'Availability not recorded');
   console.log('PASS availability requests: readable seven-day details, preserved business-wide manager/HR/consultant reports, capability denial and tenant isolation');
+
+  for (const id of ['a','b']) {
+    const employeeId = `employee-${id}`;
+    insert('users', { id: employeeId, email: `${employeeId}@example.invalid`, email_normalized: `${employeeId}@example.invalid`, display_name: `Employee ${id}`, created_at: now, updated_at: now });
+    insert('business_users', { business_id: id, user_id: employeeId, role: 'staff', permission_template: 'staff', created_at: now, updated_at: now });
+    insert('employee_onboarding_packages', { id: `packet-${id}`, business_id: id, user_id: employeeId, status: 'approved', payroll_classification: id === 'a' ? 'employee' : 'contractor',
+      sent_at: now, completed_at: now, approved_at: now, approved_by: id, created_by: id, updated_at: now, manager_note: `Private manager note ${id}` });
+    insert('employee_onboarding_items', { id: `packet-item-${id}`, package_id: `packet-${id}`, business_id: id, user_id: employeeId, item_type: 'form', title: 'Personal information', status: 'approved',
+      file_url: `/private/${id}.pdf`, file_name: `${id}.pdf`, signed_name: `Signed ${id}`, form_payload: `Sensitive payload ${id}`, created_at: now });
+  }
+  const onboarding = await reports.loadOnboardingReport(db, 'a', params);
+  assert.equal(onboarding.rows.length, 1);
+  assert.equal(onboarding.rows[0].employee_name, 'Employee a');
+  assert.equal(onboarding.rows[0].payroll_classification, 'employee');
+  assert.equal(onboarding.rows[0].item_count, 1);
+  assert.doesNotMatch(JSON.stringify(onboarding), /Sensitive payload|private\/a\.pdf|Signed a|Private manager note/,
+    'The report summary must not expose submitted form data, file locations, signatures or manager notes');
+  const onboardingPage = load('src/routes/reports/onboarding/+page.server.ts');
+  const onboardingPageData = await onboardingPage.load({ locals, url: new URL(`https://criminiops.com/reports/onboarding?start=${params.start}&end=${params.end}`) });
+  assert.deepEqual(onboardingPageData.rows, onboarding.rows, 'The protected onboarding report page returns the selected tenant only');
+  await assert.rejects(onboardingPage.load({ locals: { ...locals, businessRole: 'staff', businessPermissionTemplate: 'staff', businessCapabilities: [] },
+    url: new URL('https://criminiops.com/reports/onboarding') }), { location: '/app' });
+  console.log('PASS onboarding report page: two-tenant scope, report permission denial and exclusion of sensitive packet payload, signature, file URL and manager note');
 
   for(const id of ['a','b']) insert('waste_logs',{id:'waste-'+id,business_id:id,submitted_by_user_id:id,product:'Product '+id,amount:1,reason:'Discarded',created_at:now});
   insert('waste_logs',{id:'waste-a2',business_id:'a',submitted_by_user_id:'a',product:'Second same-second product',amount:2,reason:'Discarded',created_at:now});
@@ -156,22 +185,28 @@ try {
     const range=policy.reportRange({start:day,end:day,timeZone:'America/New_York'},14);
     assert.equal(range.endTs-range.startTs,hours*3600);
   }
-  for(const ts of ['2026-11-01T05:20:00Z','2026-11-01T06:20:00Z']) insert('temps',{business_id:'a',sensor_id:1,temperature:40,ts:Date.parse(ts)/1000});
-  insert('temps',{business_id:'b',sensor_id:1,temperature:99,ts:Date.parse('2026-11-01T05:20:00Z')/1000});
-  const hourly=await reports.loadTemperatureHourlyAverageReport(db,'a',{start:'2026-11-01',end:'2026-11-01',timeZone:'America/New_York'});
-  assert.equal(hourly.rows.length,2); assert.equal(new Set(hourly.rows.map(row=>row.event_hour)).size,2);
-  assert.ok(hourly.rows.every(row=>row.avg_temperature===40&&row.reading_count===1&&row.avg_humidity_pct===null&&row.event_date==='2026-11-01'));
-  insert('temps',{business_id:'a',sensor_id:2,temperature:20,humidity_pct:50,ts:Date.parse('2026-11-01T18:40:00Z')/1000});
-  const india=await reports.loadTemperatureHourlyAverageReport(db,'a',{start:'2026-11-02',end:'2026-11-02',timeZone:'Asia/Kolkata'});
-  assert.equal(india.rows.length,1);assert.equal(india.rows[0].event_date,'2026-11-02');assert.match(india.rows[0].event_hour,/00:00/);
+  if (!excludeTemperature) {
+    for(const ts of ['2026-11-01T05:20:00Z','2026-11-01T06:20:00Z']) insert('temps',{business_id:'a',sensor_id:1,temperature:40,ts:Date.parse(ts)/1000});
+    insert('temps',{business_id:'b',sensor_id:1,temperature:99,ts:Date.parse('2026-11-01T05:20:00Z')/1000});
+    const hourly=await reports.loadTemperatureHourlyAverageReport(db,'a',{start:'2026-11-01',end:'2026-11-01',timeZone:'America/New_York'});
+    assert.equal(hourly.rows.length,2); assert.equal(new Set(hourly.rows.map(row=>row.event_hour)).size,2);
+    assert.ok(hourly.rows.every(row=>row.avg_temperature===40&&row.reading_count===1&&row.avg_humidity_pct===null&&row.event_date==='2026-11-01'));
+    insert('temps',{business_id:'a',sensor_id:2,temperature:20,humidity_pct:50,ts:Date.parse('2026-11-01T18:40:00Z')/1000});
+    const india=await reports.loadTemperatureHourlyAverageReport(db,'a',{start:'2026-11-02',end:'2026-11-02',timeZone:'Asia/Kolkata'});
+    assert.equal(india.rows.length,1);assert.equal(india.rows[0].event_date,'2026-11-02');assert.match(india.rows[0].event_hour,/00:00/);
+  }
   const plan=sqlite.prepare('EXPLAIN QUERY PLAN SELECT id FROM waste_logs WHERE business_id=? AND created_at>=? AND created_at<?').all('a',0,now+1);
   assert.ok(plan.some(row=>row.detail.includes('idx_waste_logs_business_created')));
-  console.log('PASS restaurant-local dates, invalid/reversed/excessive ranges, 23/25-hour DST days, repeated hours, half-hour zones, missing humidity and indexed timestamp filters');
+  console.log(excludeTemperature
+    ? 'PASS non-temperature report dates, invalid/reversed/excessive ranges, 23/25-hour DST days and indexed timestamp filters'
+    : 'PASS restaurant-local dates, invalid/reversed/excessive ranges, 23/25-hour DST days, repeated hours, half-hour zones, missing humidity and indexed timestamp filters');
 
   for(const value of ['=SUM(1,1)',' +1','\n=1','\ttext','\rtext','\uFF1D1+1','\uFF0B1','\uFF0D1','\uFF201']) assert.ok(history.csvEscape(value).replace(/^"/,'').startsWith("'"));
   assert.equal(history.csvEscape('a,"b"\nc'),'"a,""b""\nc"');
   assert.equal(history.csvEscape('caf\u00e9 \ud83c\udf44'),'caf\u00e9 \ud83c\udf44');
-  for(const name of ['lists','schedule','requests','temperature','onboarding','waste']) {
+  const reportNames = ['lists','schedule','requests','onboarding','waste'];
+  if (!excludeTemperature) reportNames.push('temperature');
+  for(const name of reportNames) {
     await assert.rejects(csv(name,'',{businessRole:'staff',businessPermissionTemplate:'staff'}),{location:'/app'});
   }
   assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(),[]);

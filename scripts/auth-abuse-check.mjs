@@ -167,10 +167,6 @@ expect('src/routes/api/billing/google-play-notifications/+server.ts', 'google pl
   source.includes("return json({ ok: false, error: 'Unauthorized.' }, { status: 401 })")
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'auth abuse documentation exists', (source) =>
-  source.includes('Login attempts are rate-limited') && source.includes('Audit logs store hashed')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

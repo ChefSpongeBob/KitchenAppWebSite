@@ -108,18 +108,6 @@ const sensitiveServer = read('src/lib/server/sensitive.ts');
 expect('Sensitive vault uses AES-GCM encryption', sensitiveServer.includes('AES-GCM-256') && sensitiveServer.includes('encryptSensitiveJsonPayload'));
 expect('Sensitive vault enforces HR access permission', sensitiveServer.includes('hr_sensitive_access') && sensitiveServer.includes('canAccessEmployeeSensitiveData'));
 
-const storeDoc = read('docs/PROJECT_HANDOFF.md');
-expect('Store billing doc lists Cloudflare billing secrets', storeDoc.includes('APP_STORE_PRIVATE_KEY') && storeDoc.includes('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON'));
-expect('Cloudflare handoff lists Turnstile secrets', storeDoc.includes('TURNSTILE_SITE_KEY') && storeDoc.includes('TURNSTILE_SECRET_KEY'));
-expect('Cloudflare handoff lists edge WAF and auth route rate limits', storeDoc.includes('Managed WAF rules') && storeDoc.includes('/login') && storeDoc.includes('/register') && storeDoc.includes('/forgot-password'));
-expect('Cloudflare handoff documents signup allowlist testing lock', storeDoc.includes('OWNER_SIGNUP_ALLOWLIST') && storeDoc.includes('PUBLIC_SIGNUP_ENABLED=false'));
-
-const playbook = read('docs/PROJECT_HANDOFF.md');
-expect('Deploy playbook references DB binding, not old kitchen binding', playbook.includes('d1 execute DB --remote') && !playbook.includes('d1 execute kitchen --remote'));
-expect('Deploy playbook includes Cloudflare readiness check', playbook.includes('npm run test:cloudflare-readiness'));
-expect('Deploy playbook lists sensitive encryption secret', playbook.includes('SENSITIVE_DATA_KEY'));
-expect('Deploy playbook lists password pepper secret', playbook.includes('PASSWORD_PEPPER'));
-
 const gitignore = read('.gitignore');
 expect('Local database backup folder is ignored', gitignore.includes('.db-backups/'));
 

@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createTestD1 } from './helpers/test-d1.mjs';
 
 const root = process.cwd();
 
@@ -8,73 +9,51 @@ function read(relativePath) {
 }
 
 function extractQuotedArray(source, name) {
-  const match = source.match(new RegExp(`const\\s+${name}\\s*=\\s*\\[([\\s\\S]*?)\\];`));
-  if (!match) throw new Error(`Could not find ${name}.`);
+  const match = source.match(new RegExp('const\\s+' + name + '\\s*=\\s*\\[([\\s\\S]*?)\\];'));
+  if (!match) throw new Error('Could not find ' + name + '.');
   return [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]);
 }
 
-function parseInventoryCatalog(source) {
-  const catalogStart = source.indexOf('## Full Table Catalog');
-  if (catalogStart === -1) throw new Error('DB inventory is missing the full table catalog.');
-
-  const tableBlocks = new Map();
-  const catalog = source.slice(catalogStart);
-  const blocks = catalog.split(/^### /m).slice(1);
-  for (const block of blocks) {
-    const newlineIndex = block.indexOf('\n');
-    if (newlineIndex === -1) continue;
-    const table = block.slice(0, newlineIndex).trim();
-    tableBlocks.set(table, block.slice(newlineIndex + 1));
-  }
-  return tableBlocks;
-}
-
-function readDroppedMigrationTables() {
-  const droppedTables = new Set();
-  const migrationNames = readdirSync(resolve(root, 'migrations'))
-    .filter((name) => name.endsWith('.sql'))
-    .sort((a, b) => a.localeCompare(b));
-
-  for (const migrationName of migrationNames) {
-    const migration = read(`migrations/${migrationName}`);
-    const operations = [
-      ...migration.matchAll(/\b(CREATE|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi)
-    ].map((match) => ({ index: match.index, operation: match[1].toUpperCase(), table: match[2] }));
-
-    for (const match of migration.matchAll(/\bALTER\s+TABLE\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s+RENAME\s+TO\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi)) {
-      operations.push({ index: match.index, operation: 'RENAME', table: match[1], target: match[2] });
-    }
-
-    for (const operation of operations.sort((a, b) => a.index - b.index)) {
-      if (operation.operation === 'DROP') droppedTables.add(operation.table);
-      else if (operation.operation === 'CREATE') droppedTables.delete(operation.table);
-      else {
-        droppedTables.add(operation.table);
-        droppedTables.delete(operation.target);
-      }
-    }
-  }
-
-  return droppedTables;
-}
-
-function hasColumn(block, column) {
-  return block.includes(`- \`${column}\``);
+function hasColumn(columns, column) {
+  return columns.has(column);
 }
 
 function pushCheck(checks, label, ok, detail = '') {
   checks.push({ label, ok: Boolean(ok), detail });
 }
 
-const inventory = read('docs/DB_ROUTE_INVENTORY.md');
+const schema = createTestD1();
+const tableNames = schema.sqlite
+  .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+  .all()
+  .map((row) => row.name);
+const catalog = new Map();
+for (const table of tableNames) {
+  const quotedTable = table.replaceAll('"', '""');
+  const columns = schema.sqlite.prepare('PRAGMA table_info("' + quotedTable + '")').all().map((row) => row.name);
+  catalog.set(table, new Set(columns));
+}
+
 const tenantSource = read('src/lib/server/tenant.ts');
 const adminSource = read('src/lib/server/admin.ts');
 const registerSource = read('src/routes/register/+page.server.ts');
 const registrationPlanSource = read('src/lib/server/registration.ts');
 const packageJson = read('package.json');
+const schemaSnapshot = read('scripts/fixtures/current-schema.sql');
+const fixtureHelper = read('scripts/helpers/test-d1.mjs');
 
-const catalog = parseInventoryCatalog(inventory);
-for (const table of readDroppedMigrationTables()) catalog.delete(table);
+const snapshotMatch = schemaSnapshot.match(/Through migration (\d+)/);
+const snapshotVersion = snapshotMatch ? Number(snapshotMatch[1]) : NaN;
+const allMigrations = readdirSync(resolve(root, 'migrations'))
+  .filter((name) => /^\d{4}_.+\.sql$/.test(name))
+  .sort((a, b) => a.localeCompare(b));
+const expectedFixtureMigrations = allMigrations.filter((name) => Number(name.slice(0, 4)) > snapshotVersion);
+const referencedFixtureMigrations = [...fixtureHelper.matchAll(/readFileSync\(['"]migrations\/([^'"]+\.sql)['"]/g)]
+  .map((match) => match[1])
+  .filter((name) => Number(name.slice(0, 4)) > snapshotVersion);
+const missingFixtureMigrations = expectedFixtureMigrations.filter((name) => !referencedFixtureMigrations.includes(name));
+const unexpectedFixtureMigrations = referencedFixtureMigrations.filter((name) => !expectedFixtureMigrations.includes(name));
+
 const allTables = [...catalog.keys()].sort();
 const tenantTables = new Set(extractQuotedArray(tenantSource, 'TENANT_TABLES'));
 
@@ -105,7 +84,7 @@ const approvedGlobalTables = new Map([
   ['trial_denials', 'global anti-abuse trial denial registry'],
   ['user_invites', 'legacy user invite table; active restaurant onboarding uses business_invites'],
   ['user_preferences', 'global per-user settings and tour completion state'],
-	['communication_consent_events', 'global per-user communication consent history with optional business context'],
+  ['communication_consent_events', 'global per-user communication consent history with optional business context'],
   ['users', 'global identity table; tenant authority lives in business_users']
 ]);
 
@@ -114,8 +93,8 @@ const tenantWithBusinessId = [];
 const unclassified = [];
 
 for (const table of allTables) {
-  const block = catalog.get(table) ?? '';
-  const hasBusinessId = hasColumn(block, 'business_id');
+  const columns = catalog.get(table) ?? new Set();
+  const hasBusinessId = hasColumn(columns, 'business_id');
   const alternateColumn = alternateTenantColumns.get(table);
   const isTenantTable = tenantTables.has(table);
   const isApprovedGlobal = approvedGlobalTables.has(table);
@@ -123,22 +102,22 @@ for (const table of allTables) {
   if (hasBusinessId) tenantWithBusinessId.push(table);
 
   if (isTenantTable) {
-    pushCheck(checks, `${table} is tenant-scoped with business_id`, hasBusinessId, `${table} is in TENANT_TABLES but inventory does not show business_id.`);
+    pushCheck(checks, table + ' is tenant-scoped with business_id', hasBusinessId, table + ' is in TENANT_TABLES but the migrated schema does not show business_id.');
     continue;
   }
 
   if (alternateColumn) {
     pushCheck(
       checks,
-      `${table} has approved alternate tenant column ${alternateColumn}`,
-      hasColumn(block, alternateColumn),
-      `${table} is alternate-scoped but inventory does not show ${alternateColumn}.`
+      table + ' has approved alternate tenant column ' + alternateColumn,
+      hasColumn(columns, alternateColumn),
+      table + ' is alternate-scoped but the migrated schema does not show ' + alternateColumn + '.'
     );
     continue;
   }
 
   if (isApprovedGlobal) {
-    pushCheck(checks, `${table} is approved global/system table`, true, approvedGlobalTables.get(table));
+    pushCheck(checks, table + ' is approved global/system table', true, approvedGlobalTables.get(table));
     continue;
   }
 
@@ -153,17 +132,27 @@ pushCheck(
   tenantMissingFromSource.join(', ')
 );
 
-const tenantMissingFromInventory = [...tenantTables].filter((table) => !catalog.has(table));
+const tenantMissingFromSchema = [...tenantTables].filter((table) => !catalog.has(table));
 pushCheck(
   checks,
-  'every TENANT_TABLES entry exists in DB inventory',
-  tenantMissingFromInventory.length === 0,
-  tenantMissingFromInventory.join(', ')
+  'every TENANT_TABLES entry exists in the migrated schema fixture',
+  tenantMissingFromSchema.length === 0,
+  tenantMissingFromSchema.join(', ')
 );
 
 pushCheck(
   checks,
-  'every DB table has an explicit tenancy classification',
+  'the migrated schema fixture applies every migration after its declared snapshot',
+  Number.isFinite(snapshotVersion) && missingFixtureMigrations.length === 0 && unexpectedFixtureMigrations.length === 0,
+  [
+    missingFixtureMigrations.length ? 'missing: ' + missingFixtureMigrations.join(', ') : '',
+    unexpectedFixtureMigrations.length ? 'unexpected: ' + unexpectedFixtureMigrations.join(', ') : ''
+  ].filter(Boolean).join('; ')
+);
+
+pushCheck(
+  checks,
+  'every schema table has an explicit tenancy classification',
   unclassified.length === 0,
   unclassified.join(', ')
 );
@@ -206,13 +195,15 @@ pushCheck(
 
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
-  console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);
-  if (!check.ok && check.detail) console.log(`  ${check.detail}`);
+  console.log((check.ok ? 'PASS ' : 'FAIL ') + check.label);
+  if (!check.ok && check.detail) console.log('  ' + check.detail);
 }
 
-console.log(`\nClassified tables: ${allTables.length}`);
-console.log(`Tenant business_id tables: ${tenantWithBusinessId.length}`);
-console.log(`Alternate tenant-column tables: ${alternateTenantColumns.size}`);
-console.log(`Approved global/system tables: ${approvedGlobalTables.size}`);
+console.log('\nClassified tables: ' + allTables.length);
+console.log('Tenant business_id tables: ' + tenantWithBusinessId.length);
+console.log('Alternate tenant-column tables: ' + alternateTenantColumns.size);
+console.log('Approved global/system tables: ' + approvedGlobalTables.size);
+console.log('Post-snapshot migrations applied by fixture: ' + referencedFixtureMigrations.length);
 
+schema.close();
 if (failed.length) process.exit(1);

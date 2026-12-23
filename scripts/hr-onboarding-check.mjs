@@ -373,13 +373,6 @@ expect('migrations/0098_employee_onboarding_legal_workflow.sql', 'legal onboardi
   source.includes("WHERE form_key IN ('federal_i9', 'federal_w4', 'state_withholding')")
 );
 
-expect('docs/PROJECT_HANDOFF.md', 'Phase 10 manual testing notes are tracked', (source) =>
-  source.includes('9. Invite, onboarding, and HR') &&
-  source.includes('Test owner, manager, employee, consultant, and contractor invite flows') &&
-  source.includes('employee/manager invite registration skips business pricing') &&
-  source.includes('Legal/payroll review is still required')
-);
-
 const failed = checks.filter((check) => !check.ok);
 for (const check of checks) {
   console.log(`${check.ok ? 'PASS' : 'FAIL'} ${check.label}`);

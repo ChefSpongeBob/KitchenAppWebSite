@@ -38,7 +38,8 @@ expect('src/routes/admin/creator/+page.svelte', 'Creator Studio renders all cont
   source.includes("editorType === 'recipe'") &&
   source.includes("editorType === 'document'") &&
   source.includes("editorType === 'menu'") &&
-  source.includes('menuDocuments') &&
+  source.includes('{#each data.documents as menu}') &&
+  source.includes('action="?/update_document"') &&
   !source.includes("goto('/admin/category-creator')") &&
     !source.includes("goto('/admin/menus')")
 );
