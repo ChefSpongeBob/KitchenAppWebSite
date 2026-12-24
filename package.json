@@ -137,8 +137,7 @@
 		"@capacitor/share": "8.0.3",
 		"devalue": "5.9.4",
 		"fflate": "0.8.4",
-		"pdfjs-dist": "6.4.299",
-		"tesseract.js": "^6.0.1"
+		"pdfjs-dist": "6.4.299"
 	},
 	"overrides": {
 		"@capacitor/cli": {
