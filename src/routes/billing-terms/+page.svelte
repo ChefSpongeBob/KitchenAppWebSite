@@ -47,7 +47,7 @@
 				not retroactively refund a completed billing period.
 			</p>
 			{:else}
-			<p>Temperature monitoring is coming soon and is not currently available for purchase.</p>
+			<p>Temperature monitoring is coming soon, is undergoing regulatory testing, and is not currently available for purchase.</p>
 			{/if}
 		</div>
 

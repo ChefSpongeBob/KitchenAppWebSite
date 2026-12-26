@@ -105,7 +105,7 @@
 		},
 		{
 			title: 'Monitoring + Vendor Tools',
-			detail: isAppFeatureReleased('temps') ? 'Temperature nodes, vendors, history exports, and operational review.' : 'Temperature monitoring is coming soon, pending regulatory approval. Vendors and history exports are available in the app.'
+			detail: isAppFeatureReleased('temps') ? 'Temperature nodes, vendors, history exports, and operational review.' : 'Vendors, history exports, and operational review. Temperature monitoring is coming soon and undergoing regulatory testing.'
 		}
 	];
 

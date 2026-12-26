@@ -144,7 +144,7 @@
 				Includes up to {SENSOR_PRICING.includedSensors} sensors. Each additional sensor is ${SENSOR_PRICING.additionalSensorMonthly}/month.
 				Supported quantities depend on the approved equipment and service configuration. Sensor hardware is separate.
 			{:else}
-				Temperature monitoring is coming soon, pending regulatory approval.
+				Temperature monitoring is coming soon and undergoing regulatory testing.
 			{/if}
 		</p>
 	</section>

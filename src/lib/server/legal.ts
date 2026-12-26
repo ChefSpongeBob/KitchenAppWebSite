@@ -3,7 +3,7 @@ import { dev } from '$app/env';
 type D1 = App.RuntimeEnv['DB'];
 
 export const LIABILITY_AGREEMENT_KEY = 'terms_of_service';
-export const LIABILITY_AGREEMENT_VERSION = '2026-12-18';
+export const LIABILITY_AGREEMENT_VERSION = '2026-12-25';
 
 export async function hasAcceptedCurrentTerms(db: D1, userId: string) {
 	const row = await db.prepare(`SELECT 1 AS accepted FROM business_users bu

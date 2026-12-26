@@ -6,6 +6,9 @@ const now = Math.floor(Date.now() / 1000);
 const agreementVersion = loadServerModules()('src/lib/server/legal.ts').LIABILITY_AGREEMENT_VERSION;
 const email = 'new-account@example.invalid';
 const password = 'Isolated-registration-password7!';
+const utcToday = new Date();
+const under13Birthday = new Date(Date.UTC(utcToday.getUTCFullYear() - 12, 5, 1)).toISOString().slice(0, 10);
+const exactly13Birthday = new Date(Date.UTC(utcToday.getUTCFullYear() - 13, utcToday.getUTCMonth(), utcToday.getUTCDate())).toISOString().slice(0, 10);
 function fixture({ owner = false, packet = true, inviteOverrides = {}, afterHash } = {}) {
   const test = createTestD1(), { sqlite, db } = test;
   const insert = (table, row) => {
@@ -90,6 +93,37 @@ await check('purchaser cannot accept a missing or outdated Terms version', async
     const result = await t.act({ ...t.fields, liability_agreement_version: version }); assert.equal(result.status, 400); t.unchanged();
   }
 }, { owner: true });
+await check('under-13 employee invitation signup is refused before account or tenant writes', async t => {
+  const result = await t.act({ ...t.fields, birthday: under13Birthday, real_name: 'Underage Fixture', display_name: 'Underage Fixture' });
+  assert.equal(result.status, 403); assert.equal(result.data.ageRejected, true);
+  assert.equal(result.data.activeSlideId, 'age'); assert.deepEqual(result.data.values, { birthday: under13Birthday }); t.unchanged();
+});
+await check('under-13 purchaser signup is refused before account or tenant writes', async t => {
+  const result = await t.act({ ...t.fields, birthday: under13Birthday, real_name: 'Underage Fixture', display_name: 'Underage Fixture' });
+  assert.equal(result.status, 403); assert.equal(result.data.ageRejected, true);
+  assert.equal(result.data.activeSlideId, 'age'); assert.deepEqual(result.data.values, { birthday: under13Birthday }); t.unchanged();
+}, { owner: true });
+await check('the exact 13th birthday remains eligible for an invited account', async t => {
+  await assert.rejects(t.act({ ...t.fields, birthday: exactly13Birthday }), { location: '/register/welcome?onboarding=1' });
+  const user = t.sqlite.prepare('SELECT id FROM users WHERE email_normalized=?').get(email);
+  assert.ok(user); assert.equal(t.sqlite.prepare('SELECT birthday FROM employee_profiles WHERE user_id=?').get(user.id).birthday, exactly13Birthday);
+});
+await check('under-13 existing account cannot accept a second restaurant invitation', async t => {
+  const accountId = 'existing-invite-account';
+  t.insert('users', { id: accountId, email, email_normalized: email, created_at: now, updated_at: now });
+  const form = new FormData();
+  for (const [key, value] of Object.entries({ invite_code: 'ISOLATED-REGISTRATION', real_name: 'Underage Fixture', birthday: under13Birthday,
+    user_phone: '2025550101', user_address_line_1: '1 Example Street', user_city: 'Example', user_state: 'CO', user_postal_code: '80000' })) form.set(key, value);
+  const handler = t.load('src/lib/server/businessInvitations.ts').acceptExistingAccountInvitation;
+  const result = await handler({ locals: { DB: t.db, env: t.env, userId: accountId, sessionId: 'existing-session' },
+    request: new Request('https://criminiops.com/register', { method: 'POST', body: form }), url: new URL('https://criminiops.com/register'),
+    cookies: { set() {} } }, form);
+  assert.equal(result.status, 403); assert.equal(result.data.ageRejected, true); assert.equal('values' in result.data, false);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM business_users WHERE user_id=?').get(accountId).n, 0);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM employee_profiles WHERE user_id=?').get(accountId).n, 0);
+  assert.equal(t.sqlite.prepare('SELECT COUNT(*) n FROM account_audit_logs WHERE actor_user_id=?').get(accountId).n, 0);
+  assert.equal(t.sqlite.prepare("SELECT used_at FROM business_invites WHERE id='invite'").get().used_at, null);
+});
 await check('late invited packet failure leaves no account or consumed invitation, and the same email can retry', async t => {
   t.sqlite.exec("CREATE TRIGGER fixture_failure BEFORE INSERT ON employee_sensitive_record_vault BEGIN SELECT RAISE(ABORT,'isolated late packet failure'); END");
   const result = await t.act(); t.unchanged(); assert.equal(result.status, 503);
@@ -202,12 +236,15 @@ await check('an invitation expiring during hashing cannot create any account', a
 await check('invalid passwords, email, dates and missing consent retain safe fields without any registration writes', async t => {
   for (const values of [
     { password: 'short', confirm_password: 'short' }, { email: 'invalid', confirm_email: 'invalid' },
-    { birthday: '1990-02-31' }, { email_updates: '' }
+    { email_updates: '' }
   ]) {
     const result = await t.act({ ...t.fields, ...values }); assert.equal(result.status, 400);
     assert.equal(result.data.values.realName, t.fields.real_name); assert.equal(result.data.activeSlideId, 'security');
     assert.equal('password' in result.data.values, false); t.unchanged();
   }
+  const invalidDate = await t.act({ ...t.fields, birthday: '1990-02-31' });
+  assert.equal(invalidDate.status, 400); assert.equal(invalidDate.data.activeSlideId, 'age');
+  assert.deepEqual(invalidDate.data.values, { birthday: '1990-02-31' }); t.unchanged();
 });
 await check('closed signup and disabled trial cannot create a purchaser tenant', async t => {
   t.env.OWNER_SIGNUP_ALLOWLIST = '';

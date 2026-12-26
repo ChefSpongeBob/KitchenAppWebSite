@@ -14,7 +14,7 @@
 	<section class="legal-page">
 		<p class="eyebrow">Crimini</p>
 		<h1>Terms of Service</h1>
-		<p class="updated">Effective December 18, 2026</p>
+		<p class="updated">Effective December 25, 2026</p>
 
 		<div class="legal-section">
 			<h2>Agreement And Eligibility</h2>
@@ -31,8 +31,8 @@
 			<h2>Service And Accounts</h2>
 			<p>
 				Crimini provides restaurant operations software for scheduling, staff workflows, lists,
-				recipes, documents, reports, onboarding, communication, billing access, and configured
-				temperature monitoring. Users must provide accurate information, protect credentials, use
+				recipes, documents, reports, onboarding, communication, and billing access. Users must provide
+				accurate information, protect credentials, use
 				only their assigned account, and notify support of suspected unauthorized access.
 			</p>
 		</div>
@@ -72,11 +72,12 @@
 		<div class="legal-section">
 			<h2>Monitoring Tools</h2>
 			<p>
-				Temperature monitoring supports operational awareness but is not an emergency, life-safety,
-				or regulatory certification system. Connectivity, batteries, placement, equipment, and
-				third-party services can delay or prevent readings and alerts. Businesses remain responsible
-				for manual checks, calibration, equipment, local code, food-safety decisions, staff
-				training, and incident response.
+				Temperature monitoring is a planned feature undergoing regulatory testing and is not currently
+				available for general customer use. If released, it will support operational awareness but will
+				not be an emergency, life-safety, or regulatory certification system. Connectivity, batteries,
+				placement, equipment, and third-party services may delay or prevent readings and alerts.
+				Businesses remain responsible for manual checks, calibration, equipment, local code,
+				food-safety decisions, staff training, and incident response.
 			</p>
 		</div>
 

@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { PLAN_PRICES, SENSOR_PRICING } from '#lib/billing/pricing.ts';
+	import { getRegistrationAgeStatus } from '#lib/ageEligibility.ts';
 
 	type FormValues = {
 		displayName: string;
@@ -45,7 +46,7 @@
 
 	export let agreementVersion: string;
 	export let form:
-		| { error?: string; activeSlideId?: string; values?: Partial<FormValues> }
+		| { error?: string; activeSlideId?: string; ageRejected?: boolean; values?: Partial<FormValues> }
 		| null = null;
 
 	const US_STATES = [
@@ -65,7 +66,7 @@
 	];
 	const COUNTRIES = [['United States', 'United States'], ['Canada', 'Canada'], ['Mexico', 'Mexico']];
 	const steps = [
-		'Name & Birthday', 'Address', 'Contact & Login', 'Profile Details', 'Your Business',
+		'Your Name', 'Address', 'Contact & Login', 'Profile Details', 'Your Business',
 		'Business Contact', 'Menu', 'Business Details', 'Departments & Roles', 'Choose a Plan', 'Welcome to Crimini'
 	];
 	const optionalSteps = new Set([0, 1, 3, 5, 6, 7, 8]);
@@ -93,6 +94,8 @@
 	let ownerTitle = seeded.ownerTitle ?? '';
 	let realName = seeded.realName ?? '';
 	let birthday = seeded.birthday ?? '';
+	let ageGateDenied = form?.ageRejected === true;
+	let ageGatePassed = !ageGateDenied && getRegistrationAgeStatus(birthday) === 'eligible';
 	let email = seeded.email ?? '';
 	let confirmEmail = seeded.confirmEmail ?? '';
 	let userPhone = seeded.userPhone ?? '';
@@ -157,6 +160,12 @@
 			const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 			introTimer = window.setTimeout(() => (phase = 'form'), reducedMotion ? 120 : 3600);
 		}
+		if (ageGatePassed) ensureClientFingerprint();
+		return () => { if (introTimer) window.clearTimeout(introTimer); };
+	});
+
+	function ensureClientFingerprint() {
+		if (clientFingerprint) return;
 		try {
 			const key = 'crimini_signup_fingerprint_v1';
 			const existing = window.localStorage.getItem(key);
@@ -166,8 +175,22 @@
 				window.localStorage.setItem(key, clientFingerprint);
 			}
 		} catch { clientFingerprint = ''; }
-		return () => { if (introTimer) window.clearTimeout(introTimer); };
-	});
+	}
+
+	function continueAgeGate() {
+		feedback = '';
+		const ageStatus = getRegistrationAgeStatus(birthday);
+		if (ageStatus === 'invalid') {
+			feedback = 'Enter a valid date of birth.';
+			return;
+		}
+		if (ageStatus === 'underage') {
+			ageGateDenied = true;
+			return;
+		}
+		ageGatePassed = true;
+		ensureClientFingerprint();
+	}
 
 	function passwordIsValid() {
 		if (!email.trim() || !confirmEmail.trim()) { feedback = 'Enter and confirm your email.'; return false; }
@@ -206,6 +229,7 @@
 	function selectedFiles(event: Event) { return Array.from((event.currentTarget as HTMLInputElement).files ?? []).slice(0, 6); }
 	function validateSubmission() {
 		feedback = '';
+		if (getRegistrationAgeStatus(birthday) !== 'eligible') { ageGatePassed = false; return false; }
 		if (!passwordIsValid()) { activeStep = 2; return false; }
 		if (!businessName.trim()) { feedback = 'Enter your restaurant or business name.'; activeStep = 4; return false; }
 		if (!liabilityAgreementAccepted) { feedback = 'Accept the Terms and Billing Terms to create your workspace.'; return false; }
@@ -236,6 +260,22 @@
 			<div class="intro-copy" aria-live="polite">
 				<h1 class="welcome-message">Welcome!</h1>
 				<h1 class="starting-message">Let&rsquo;s get started.</h1>
+			</div>
+		</div>
+	{:else if !ageGatePassed}
+		<div class="form-shell" in:fade={{ duration: 520 }}>
+			<header class="flow-header">
+				<img src="/crimini-mushrooms-only.svg" alt="" aria-hidden="true" />
+				<div><p>Set up Crimini</p><h1>Age check</h1></div>
+			</header>
+			<div class="step age-gate">
+				{#if ageGateDenied}
+					<p class="feedback" role="alert">Crimini accounts aren't available to people under 13.</p>
+				{:else}
+					<label><span>Date of birth</span><input type="date" bind:value={birthday} autocomplete="bday" required /></label>
+					{#if feedback || form?.error}<p class="feedback" role="alert">{feedback || form?.error}</p>{/if}
+					<footer class="actions"><button type="button" class="continue" on:click={continueAgeGate}>Continue</button></footer>
+				{/if}
 			</div>
 		</div>
 	{:else}
@@ -297,7 +337,6 @@
 						{#if activeStep === 0}
 							<div class="field-grid">
 								<label><span>Full name</span><input bind:value={realName} autocomplete="name" maxlength="120" /></label>
-								<label><span>Birthday</span><input type="date" bind:value={birthday} autocomplete="bday" /></label>
 							</div>
 						{:else if activeStep === 1}
 							<div class="field-grid">
@@ -384,7 +423,7 @@
 								<button type="button" class:active={planTier === 'medium'} on:click={() => (planTier = 'medium')} aria-pressed={planTier === 'medium'}><span><strong>Medium</strong><small>Up to 75 employees</small></span><b>${PLAN_PRICES.growth}/mo</b></button>
 								<button type="button" class:active={planTier === 'large'} on:click={() => (planTier = 'large')} aria-pressed={planTier === 'large'}><span><strong>Large</strong><small>Up to 250 employees</small></span><b>${PLAN_PRICES.enterprise}/mo</b></button>
 							</div>
-							<p class="plan-note">{#if isAppFeatureReleased('temps')}Temperature monitoring is optional: ${SENSOR_PRICING.baseMonthly}/month for up to {SENSOR_PRICING.includedSensors} sensors, then ${SENSOR_PRICING.additionalSensorMonthly}/month per additional sensor. Supported quantities depend on approved equipment.{:else}Temperature monitoring is coming soon, pending regulatory approval.{/if}</p>
+							<p class="plan-note">{#if isAppFeatureReleased('temps')}Temperature monitoring is optional: ${SENSOR_PRICING.baseMonthly}/month for up to {SENSOR_PRICING.includedSensors} sensors, then ${SENSOR_PRICING.additionalSensorMonthly}/month per additional sensor. Supported quantities depend on approved equipment.{:else}Temperature monitoring is coming soon and undergoing regulatory testing.{/if}</p>
 						{:else}
 							<div class="final-step">
 								<img src="/crimini-full-logo.jpg" alt="Crimini by NexusNorthSystemsTech, LLC" />

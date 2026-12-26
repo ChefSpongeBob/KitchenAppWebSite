@@ -7,7 +7,7 @@ import { normalizeBusinessRole } from '#lib/server/permissions.ts';
 import { getBusinessTrialAccess, CURRENT_STORE_PLAN_ACCESS_SQL } from '#lib/server/trial.ts';
 import { hashedAuditValue, getRequestIpAddress } from '#lib/server/security.ts';
 import { recordOperationalEventBestEffort } from '#lib/server/operationalEvents.ts';
-import { isCalendarDate } from '#lib/timeZones.ts';
+import { getRegistrationAgeStatus } from '#lib/ageEligibility.ts';
 import { isSensitiveEncryptionConfigured } from '#lib/server/sensitive.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
 import { LIABILITY_AGREEMENT_KEY, LIABILITY_AGREEMENT_VERSION, hasAcceptedCurrentTerms, prepareLegalAgreementAcceptance } from '#lib/server/legal.ts';
@@ -67,12 +67,17 @@ export async function acceptExistingAccountInvitation(event: {
     userPostalCode: normalizeFormText(form, 'user_postal_code', { maxLength: 24 }), email: user.email_normalized,
     termsAccepted: String(form.get('terms_accepted') ?? '') === '1'
   };
+  const ageStatus = getRegistrationAgeStatus(values.birthday);
+  if (ageStatus === 'underage') {
+    return fail(403, { error: "Crimini accounts aren't available to people under 13.", ageRejected: true });
+  }
+  if (ageStatus !== 'eligible') return fail(400, { error: 'Enter a valid date of birth.' });
   const submittedTerms = values.termsAccepted && String(form.get('terms_version') ?? '') === LIABILITY_AGREEMENT_VERSION;
   const previouslyAccepted = await hasAcceptedCurrentTerms(db, locals.userId);
   if (!previouslyAccepted && !submittedTerms) {
     return fail(400, { error: values.termsAccepted ? 'Please refresh and agree to the current Terms of Service.' : 'Please agree to the Terms of Service to continue.', values });
   }
-  if (!values.realName || !isCalendarDate(values.birthday) || !values.userPhone || !values.userAddressLine1 || !values.userCity || !values.userState || !values.userPostalCode) {
+  if (!values.realName || !values.userPhone || !values.userAddressLine1 || !values.userCity || !values.userState || !values.userPostalCode) {
     return fail(400, { error: 'Complete your information to join this restaurant.', values });
   }
   const owner = normalizeBusinessRole(invite.role) === 'owner';

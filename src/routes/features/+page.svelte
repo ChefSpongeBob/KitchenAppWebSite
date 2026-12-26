@@ -201,7 +201,7 @@
 		<p class="head-copy">
 			Crimini connects business setup, employee onboarding, scheduling, daily execution, knowledge, and communication in one operating flow.
 		</p>
-		{#if !isAppFeatureReleased('temps')}<p>Temperature monitoring shown in previews is coming soon, pending regulatory approval.</p>{/if}
+		{#if !isAppFeatureReleased('temps')}<p>Temperature monitoring shown in previews is coming soon and undergoing regulatory testing.</p>{/if}
 		<div class="head-actions">
 			<a href="/register#onboarding-slideshow" class="btn btn-primary">Get Started</a>
 			<a href="/pricing" class="btn">View Pricing</a>

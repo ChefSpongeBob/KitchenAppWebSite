@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { enhance } from '$app/forms';
+	import { getRegistrationAgeStatus } from '#lib/ageEligibility.ts';
 
 	type FormValues = {
 		displayName: string;
@@ -28,6 +29,7 @@
 	export let form:
 		| {
 				error?: string;
+				ageRejected?: boolean;
 				values?: Partial<FormValues>;
 		  }
 		| null = null;
@@ -89,9 +91,11 @@
 
 	const seeded = form?.values ?? {};
 	let phase: 'intro' | 'form' = form?.error ? 'form' : 'intro';
-	let activeStep = form?.error ? 2 : 0;
+	let activeStep = form?.error && !form?.ageRejected ? 2 : 0;
 	let fullName = seeded.realName || seeded.displayName || '';
 	let birthday = seeded.birthday || '';
+	let ageGateDenied = form?.ageRejected === true;
+	let ageGatePassed = !ageGateDenied && getRegistrationAgeStatus(birthday) === 'eligible';
 	let addressLine1 = seeded.userAddressLine1 || '';
 	let addressLine2 = seeded.userAddressLine2 || '';
 	let city = seeded.userCity || '';
@@ -111,7 +115,7 @@
 	let feedback = '';
 	let clientFingerprint = '';
 
-	$: steps = ['Name & Birthday', 'Address', existingAccount ? 'Contact' : 'Contact & Login', 'Welcome'];
+	$: steps = ['Your Name', 'Address', existingAccount ? 'Contact' : 'Contact & Login', 'Welcome'];
 
 	onMount(() => {
 		let introTimer: number | undefined;
@@ -123,12 +127,20 @@
 			}, reducedMotion ? 120 : 3600);
 		}
 
+		if (ageGatePassed) ensureClientFingerprint();
+
+		return () => {
+			if (introTimer) window.clearTimeout(introTimer);
+		};
+	});
+
+	function ensureClientFingerprint() {
+		if (clientFingerprint) return;
 		try {
 			const storageKey = 'crimini_signup_fingerprint_v1';
 			const existing = window.localStorage.getItem(storageKey);
-			if (existing?.trim()) {
-				clientFingerprint = existing.trim().slice(0, 200);
-			} else {
+			if (existing?.trim()) clientFingerprint = existing.trim().slice(0, 200);
+			else {
 				const created =
 					typeof crypto !== 'undefined' && 'randomUUID' in crypto
 						? crypto.randomUUID()
@@ -139,17 +151,28 @@
 		} catch {
 			clientFingerprint = '';
 		}
+	}
 
-		return () => {
-			if (introTimer) window.clearTimeout(introTimer);
-		};
-	});
+	function continueAgeGate() {
+		feedback = '';
+		const ageStatus = getRegistrationAgeStatus(birthday);
+		if (ageStatus === 'invalid') {
+			feedback = 'Enter a valid date of birth.';
+			return;
+		}
+		if (ageStatus === 'underage') {
+			ageGateDenied = true;
+			return;
+		}
+		ageGatePassed = true;
+		ensureClientFingerprint();
+	}
 
 	function validateCurrentStep() {
 		feedback = '';
 		if (activeStep === 0) {
-			if (!fullName.trim() || !birthday) {
-				feedback = 'Enter your name and birthday.';
+			if (!fullName.trim()) {
+				feedback = 'Enter your name.';
 				return false;
 			}
 		}
@@ -174,6 +197,11 @@
 
 	function validateSubmission(event: SubmitEvent) {
 		feedback = '';
+		if (getRegistrationAgeStatus(birthday) !== 'eligible') {
+			ageGatePassed = false;
+			event.preventDefault();
+			return;
+		}
 		if (!phone.trim() || !email.trim()) {
 			feedback = 'Enter your phone number and email.';
 			event.preventDefault();
@@ -232,6 +260,22 @@
 				<h1 class="starting-message">Let&rsquo;s get started.</h1>
 			</div>
 		</div>
+	{:else if !ageGatePassed}
+		<div class="form-shell" in:fade={{ duration: 520 }}>
+			<header class="flow-header">
+				<img src="/crimini-mushrooms-only.svg" alt="" aria-hidden="true" />
+				<div><p>Let's get started.</p><h1>Age check</h1></div>
+			</header>
+			<div class="step age-gate">
+				{#if ageGateDenied}
+					<p class="feedback" role="alert">Crimini accounts aren't available to people under 13.</p>
+				{:else}
+					<label><span>Date of birth</span><input type="date" bind:value={birthday} autocomplete="bday" required /></label>
+					{#if feedback || form?.error}<p class="feedback" role="alert">{feedback || form?.error}</p>{/if}
+					<footer class="actions"><button type="button" class="continue" on:click={continueAgeGate}>Continue</button></footer>
+				{/if}
+			</div>
+		</div>
 	{:else}
 		<div class="form-shell" in:fade={{ duration: 520 }}>
 			<header class="flow-header">
@@ -271,10 +315,6 @@
 							<label>
 								<span>Full name</span>
 								<input bind:value={fullName} autocomplete="name" maxlength="120" required />
-							</label>
-							<label>
-								<span>Birthday</span>
-								<input type="date" bind:value={birthday} autocomplete="bday" required />
 							</label>
 						{:else if activeStep === 1}
 							<div class="field-grid">

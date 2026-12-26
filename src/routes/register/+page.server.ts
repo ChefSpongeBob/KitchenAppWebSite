@@ -41,12 +41,12 @@ import { ensureScheduleSchema } from '#lib/server/schedules.ts';
 import { prepareNewAccountRegistration, type NewAccountInvitation } from '#lib/server/registration.ts';
 import { isSensitiveEncryptionConfigured } from '#lib/server/sensitive.ts';
 import { logOperationalError } from '#lib/server/observability.ts';
-import { isCalendarDate } from '#lib/timeZones.ts';
 import { acceptExistingAccountInvitation, loadBusinessInvitation } from '#lib/server/businessInvitations.ts';
 import { validateHrDocumentUpload } from '#lib/server/hrUploadValidation.ts';
+import { getRegistrationAgeStatus } from '#lib/ageEligibility.ts';
 import type { PageServerLoad } from './$types';
 
-type RegisterActiveSlideId = 'tier' | 'business' | 'security' | 'schedule' | 'purchase';
+type RegisterActiveSlideId = 'age' | 'tier' | 'business' | 'security' | 'schedule' | 'purchase';
 
 type RegistrationScheduleDepartment = {
 	name: string;
@@ -303,6 +303,15 @@ function registerFailure(
 	return fail(status, { error, activeSlideId, values });
 }
 
+function registerAgeFailure(status: number, error: string, birthday: string, ageRejected = false) {
+	return fail(status, {
+		error,
+		activeSlideId: 'age' as const,
+		values: { birthday },
+		...(ageRejected ? { ageRejected: true } : {})
+	});
+}
+
 export const actions: Actions = {
 	default: async ({ request, locals, url, cookies }) => {
 		let submittedValues: Partial<RegisterFormValues> = {};
@@ -431,6 +440,14 @@ export const actions: Actions = {
 				scheduleSetup: scheduleSetupRaw
 			};
 
+			const ageStatus = getRegistrationAgeStatus(birthday);
+			if (ageStatus === 'underage') {
+				return registerAgeFailure(403, "Crimini accounts aren't available to people under 13.", birthday, true);
+			}
+			if (ageStatus !== 'eligible') {
+				return registerAgeFailure(400, 'Enter a valid date of birth.', birthday);
+			}
+
 			if (!email || !confirmEmail || !password || !confirmPassword) {
 				return registerFailure(400, 'All fields required.', 'security', submittedValues);
 			}
@@ -463,9 +480,6 @@ export const actions: Actions = {
 			const passwordError = validateNewPassword(password, confirmPassword);
 			if (passwordError) {
 				return registerFailure(400, String(passwordError.data?.error ?? 'Enter a valid password.'), 'security', submittedValues);
-			}
-			if (birthday && !isCalendarDate(birthday)) {
-				return registerFailure(400, 'Birthday must use a valid date.', 'security', submittedValues);
 			}
 			if (contactEmail && !looksLikeEmail(contactEmail)) {
 				return registerFailure(400, 'Enter a valid business contact email.', 'business', submittedValues);

@@ -93,6 +93,31 @@ expect('src/lib/components/onboarding/EmployeeInviteRegistration.svelte', 'emplo
   !source.includes('liability_agreement_accepted')
 );
 
+function ageGateHidesRegistrationFields(source) {
+  const gateStart = source.indexOf('{:else if !ageGatePassed}');
+  const formStart = source.indexOf('\n\t{:else}\n\t\t<div class="form-shell"', gateStart);
+  if (gateStart < 0 || formStart < 0) return false;
+  const gate = source.slice(gateStart, formStart);
+  return gate.includes('type="date"') &&
+    gate.includes('Crimini accounts aren\'t available to people under 13.') &&
+    !gate.includes('<form') &&
+    !gate.includes('name="real_name"') &&
+    !gate.includes('name="email"') &&
+    !gate.includes('name="user_phone"');
+}
+
+expect('src/lib/components/onboarding/EmployeeInviteRegistration.svelte', 'employee age screen precedes personal details and rejects under-13 signup without submitting registration fields', ageGateHidesRegistrationFields);
+expect('src/lib/components/onboarding/OwnerRegistration.svelte', 'purchaser age screen precedes personal details and rejects under-13 signup without submitting registration fields', ageGateHidesRegistrationFields);
+
+expect('src/lib/components/onboarding/EmployeeInviteRegistration.svelte', 'employee signup fingerprint is delayed until the age gate passes', (source) =>
+  source.includes('if (ageGatePassed) ensureClientFingerprint()') &&
+  source.includes('ageGatePassed = true;\n\t\tensureClientFingerprint();')
+);
+expect('src/lib/components/onboarding/OwnerRegistration.svelte', 'purchaser signup fingerprint is delayed until the age gate passes', (source) =>
+  source.includes('if (ageGatePassed) ensureClientFingerprint()') &&
+  source.includes('ageGatePassed = true;\n\t\tensureClientFingerprint();')
+);
+
 expect('src/lib/components/onboarding/EmployeeInviteRegistration.svelte', 'employee communication consent is informed and affirmative', (source) =>
   source.includes('May we send you optional operational email notifications?') &&
   source.includes('May we send you optional operational text messages?') &&

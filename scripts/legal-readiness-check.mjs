@@ -96,12 +96,17 @@ const pageText = (route, props = {}) => render(publicPages[route], { props: {
   .replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 const privacyText = pageText('privacy');
 assert.ok(privacyText.includes(company));
+assert.match(privacyText, /Temperature monitoring is a planned feature undergoing regulatory testing and is not currently available for general customer use/);
+assert.match(privacyText, /where retained from prior or explicitly authorized testing/);
+assert.doesNotMatch(privacyText, /operate configured sensor monitoring/);
 assert.match(privacyText, /SMS and push notification delivery are not currently available/);
 assert.match(privacyText, /Saved preferences do not activate either service/);
 assert.match(privacyText, /Crimini staff use separately permissioned tools/);
 assert.doesNotMatch(privacyText, /deliver requested email, text, and push|Optional email or text notifications are sent/);
 const termsText = pageText('terms');
 assert.ok(termsText.includes(company));
+assert.match(termsText, /Temperature monitoring is a planned feature undergoing regulatory testing and is not currently available for general customer use/);
+assert.doesNotMatch(termsText, /configured temperature monitoring/);
 assert.match(termsText, /not government verification of employment eligibility/);
 const agreement = load('src/lib/server/legal.ts');
 const agreementDate = new Date(agreement.LIABILITY_AGREEMENT_VERSION + 'T12:00:00Z')
@@ -109,13 +114,14 @@ const agreementDate = new Date(agreement.LIABILITY_AGREEMENT_VERSION + 'T12:00:0
 assert.ok(termsText.includes('Effective ' + agreementDate), 'New acceptance version must match the displayed Terms date');
 const billingText = pageText('billing-terms');
 assert.match(billingText, /Small at \$29 per month, Medium at \$49 per month, and Large at \$69 per month/);
-assert.match(billingText, /Temperature monitoring is coming soon and is not currently available for purchase/);
+assert.match(billingText, /Temperature monitoring is coming soon, is undergoing regulatory testing, and is not currently available for purchase/);
 assert.doesNotMatch(billingText, /\$17 per month for up to 12 active sensors/);
 assert.match(pageText('about'), /Temperature monitoring is coming soon/);
-assert.match(pageText('home'), /Temperature monitoring is coming soon, pending regulatory approval/);
-assert.match(pageText('features'), /Temperature monitoring shown in previews is coming soon, pending regulatory approval/);
-assert.match(pageText('how-it-works'), /Temperature monitoring is coming soon, pending regulatory approval/);
-assert.match(pageText('pricing'), /Temperature monitoring is coming soon, pending regulatory approval/);
+for (const route of ['home', 'features', 'how-it-works', 'pricing']) {
+  assert.match(pageText(route), /Temperature monitoring(?: shown in previews)? is coming soon and undergoing regulatory testing/);
+}
+assert.match(pageText('home'), /Vendors, history exports, and operational review/);
+assert.match(pageText('how-it-works'), /Vendors, history, exports, and operational review/);
 assert.match(render(publicPages.home, { props: {} }).body, /<img\b/);
 featureRelease.TEMPERATURE_MONITORING_RELEASED = true;
 const releasedBillingText = pageText('billing-terms');

@@ -187,7 +187,7 @@
 		},
 		{
 			title: 'Monitoring + Reports',
-			detail: isAppFeatureReleased('temps') ? 'Temperature monitoring, vendors, history, exports, and operational review.' : 'Vendors, history, exports, and operational review. Temperature monitoring is coming soon.'
+			detail: isAppFeatureReleased('temps') ? 'Temperature monitoring, vendors, history, exports, and operational review.' : 'Vendors, history, exports, and operational review. Temperature monitoring is coming soon and undergoing regulatory testing.'
 		}
 	];
 
@@ -221,7 +221,7 @@
 	const rolloutNotes = [
 		'The owner account creates the business workspace first.',
 		'Employee onboarding is controlled from admin after workspace setup.',
-		isAppFeatureReleased('temps') ? 'Temperature systems can be connected after the core app is running.' : 'Temperature monitoring is coming soon, pending regulatory approval.',
+		isAppFeatureReleased('temps') ? 'Temperature systems can be connected after the core app is running.' : 'Temperature monitoring is coming soon and undergoing regulatory testing.',
 		'Store billing and mobile store release remain part of the final production launch path.'
 	];
 

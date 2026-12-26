@@ -14,13 +14,14 @@
 	<section class="legal-page">
 		<p class="eyebrow">Crimini</p>
 		<h1>Privacy Policy</h1>
-		<p class="updated">Updated November 26, 2026</p>
+		<p class="updated">Updated December 25, 2026</p>
 
 		<div class="legal-section">
 			<h2>Scope</h2>
 			<p>
-				This policy applies to Crimini websites, mobile apps, restaurant workspaces, and connected
-				temperature-monitoring services operated by NexusNorthSystemsTech, LLC. A restaurant controls the business and
+				This policy applies to Crimini websites, mobile apps, and restaurant workspaces operated by
+				NexusNorthSystemsTech, LLC. Temperature monitoring is a planned feature undergoing regulatory
+				testing and is not currently available for general customer use. A restaurant controls the business and
 				employee records placed in its workspace. NexusNorthSystemsTech, LLC processes those records to provide
 				Crimini.
 			</p>
@@ -49,8 +50,9 @@
 			</p>
 			<p>
 				<strong>Device and technical data:</strong> session and device identifiers, push-notification
-				tokens, IP address, user agent, security and audit events, uploaded files, and temperature-sensor
-				serial, temperature, humidity, battery, signal, gateway, and status data.
+				tokens, IP address, user agent, security and audit events, uploaded files, and, where retained
+				from prior or explicitly authorized testing, temperature-sensor serial, temperature, humidity,
+				battery, signal, gateway, and status data.
 			</p>
 		</div>
 
@@ -59,8 +61,8 @@
 			<p>
 				We use data to create and secure accounts, provide tenant-scoped restaurant workspaces,
 				process enabled purchases and entitlements, deliver schedules and operational tools, support
-				employee onboarding, send transactional email, operate configured sensor
-				monitoring, maintain audit records, prevent abuse, troubleshoot failures, and improve
+				employee onboarding, send transactional email, maintain any retained sensor-test records and
+				audit records, prevent abuse, troubleshoot failures, and improve
 				service reliability.
 			</p>
 			<p>Crimini does not use customer data for third-party advertising or cross-app tracking.</p>
@@ -142,7 +144,10 @@
 		<div class="legal-section">
 			<h2>Children And Processing Location</h2>
 			<p>
-				Crimini is a business service and is not directed to children under 13. Data may be
+				Crimini is a business service and is not directed to children under 13. Registration asks for
+				date of birth before other registration details, and Crimini does not allow accounts for
+				children under 13 or provide a parental-consent signup flow. For accounts that pass the age
+				screen, date of birth is retained in the employee profile. Data may be
 				processed in the United States and other locations where service providers operate, subject
 				to applicable legal protections.
 			</p>
